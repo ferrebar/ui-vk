@@ -138,7 +138,9 @@ explicit error before recording.
 `scene.begin_layer(rect, opacity, blur)` clips children to the declared
 content bounds and composites them once at `end_layer()`. Blur uses a
 separable Gaussian with sigma in framebuffer pixels (0 through 32), with
-three sigma of filter padding cropped to the parent clip. Nested layers
+three sigma of filter padding cropped to the parent clip. Finite radii
+above 32 px saturate at that limit after DPI scaling, including shadows
+and backdrops. Negative or non-finite values fail preflight. Nested layers
 render inside out. A blurred group needs two targets. The final vertical
 pass composites into the parent. Capacity includes one instance per
 composite plus one per horizontal pass.

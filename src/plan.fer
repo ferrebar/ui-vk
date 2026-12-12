@@ -79,7 +79,7 @@ fn validate(p: Primitive, screen: Clip, images: Int, programs: List[Int]) -> Res
   }
   if !finite(p.rect) || !finite(p.uv) || ((p.rect.w<=0.0f32 || p.rect.h<=0.0f32) && p.kind!=Kind.BeginLayer) ||
     !valid(p.color) || !valid(p.bottom) || !valid(p.border) || !(p.opacity>=0.0f32 && p.opacity<=1.0f32) ||
-    !(p.blur>=0.0f32 && p.blur<=32.0f32) || !p.radius.is_finite() || p.radius<0.0f32 ||
+    !p.blur.is_finite() || p.blur<0.0f32 || !p.radius.is_finite() || p.radius<0.0f32 ||
     !p.stroke.is_finite() || p.stroke<0.0f32 {
       return Err(VulkanError.Missing("Invalid UI geometry, color, opacity or blur"))
     }
@@ -246,8 +246,12 @@ pub(pkg) fn plan(scene: Scene, images: Int, programs: List[Int], budget: Int, ca
     bytes: 0,
     draws: 0
   }
-  for p in scene.items {
-    validate(p, screen, images, programs)?
+  for item in scene.items {
+    validate(item, screen, images, programs)?
+    // A logical shadow can exceed the physical kernel limit after a DPI change.
+    // Use the same saturated radius for padding, allocation and shader input.
+    var p = item
+    p.blur = p.blur.min(32.0f32)
     let scope = scopes[scopes.len() - 1]
     match p.kind {
       BeginLayer => scopes.push(result.begin(scope, p, budget))

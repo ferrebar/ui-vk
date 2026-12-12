@@ -596,3 +596,28 @@ fn import_views() -> Unit {
   expect.equal(restored.at(0, 0), blue)
   expect.equal(restored.at(2, 0), white)
 }
+
+fn large_effects(sigma: f32) -> Scene {
+  var scene = Scene.new(160, 80)
+  var shadow = Primitive.new(bounds(16, 20, 40, 40), RED)
+  shadow.kind = Kind.Shadow
+  shadow.blur = sigma
+  scene.add(shadow)
+  scene.begin_layer(bounds(98, 18, 44, 44), 1.0f32, sigma)
+  scene.fill(bounds(98, 18, 44, 44), BLUE)
+  scene.end_layer()
+  return scene
+}
+
+#[test("a monitor scale change saturates soft effects without rejecting the frame")]
+fn hidpi_effects() -> Unit {
+  var h = host()
+  let limit = h.render(large_effects(32.0f32), 0)
+  let scaled = h.render(large_effects(18.0f32 * 2.0f32), 1)
+  expect.equal(scaled.frame.layer_passes, 2)
+  expect.equal(scaled.at(60, 40).r>0u8, true)
+  expect.equal(scaled.at(94, 40).b>0u8, true)
+  for x in 0..160 {
+    expect.equal(scaled.at(x, 40), limit.at(x, 40))
+  }
+}

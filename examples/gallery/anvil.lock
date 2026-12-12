@@ -20,7 +20,7 @@ vulkan = "../../../../libs/vulkan"
 source = "../.."
 name = "ui_vk"
 version = "0.1.0"
-fingerprint = "fnv1a64:a46dd2c8bdc3ebb5"
+fingerprint = "fnv1a64:815276e33f1462ac"
 
 [packages.dependencies]
 draw = "../../../draw"
