@@ -3,32 +3,35 @@ root = "."
 
 [[packages]]
 source = "."
-name = "ui_vk"
+name = "ui-vk"
 version = "0.1.0"
-fingerprint = "fnv1a64:815276e33f1462ac"
+fingerprint = "fnv1a64:ebc4dde42be095c4"
 
 [packages.dependencies]
-draw = "../draw"
-ui = "../ui"
-vulkan = "../../libs/vulkan"
+draw = "registry+https://pkg.ferron-lang.dev/ferrebar/draw@0.1.0"
+ui = "registry+https://pkg.ferron-lang.dev/ferrebar/ui@0.1.0"
+vulkan = "registry+https://pkg.ferron-lang.dev/ferron-lang/vulkan@0.2.2"
 
 [[packages]]
-source = "../../libs/vulkan"
-name = "vulkan"
-version = "0.2.1"
-fingerprint = "fnv1a64:8709134d1e9c939d"
-
-[[packages]]
-source = "../draw"
+source = "registry+https://pkg.ferron-lang.dev/ferrebar/draw@0.1.0"
 name = "draw"
 version = "0.1.0"
-fingerprint = "fnv1a64:7683fe379a39154f"
+fingerprint = "fnv1a64:2661b21514ca61b4"
+checksum = "sha256:aa8f491bb42ac8c934c032c91804557510737416d91aef587813f9ad47917733"
 
 [[packages]]
-source = "../ui"
+source = "registry+https://pkg.ferron-lang.dev/ferrebar/ui@0.1.0"
 name = "ui"
 version = "0.1.0"
-fingerprint = "fnv1a64:691608cdc06f36f2"
+fingerprint = "fnv1a64:305d3b2a6324b0b2"
+checksum = "sha256:52d74223f8cf2db18dc3c781af558b3d700a566155fde7f36178aa2d4812b082"
 
 [packages.dependencies]
-draw = "../draw"
+draw = "registry+https://pkg.ferron-lang.dev/ferrebar/draw@0.1.0"
+
+[[packages]]
+source = "registry+https://pkg.ferron-lang.dev/ferron-lang/vulkan@0.2.2"
+name = "vulkan"
+version = "0.2.2"
+fingerprint = "fnv1a64:17d542276c39face"
+checksum = "sha256:110ca238b749d74d58cf7b47598dd3455c98bac7114aabee837e6b9babf4169a"

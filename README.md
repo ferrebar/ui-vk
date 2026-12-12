@@ -1,6 +1,8 @@
 # ui_vk
 
-A Vulkan painter for Ferron's [UI scene](../ui/src/scene.fer). It records
+[ferrebar/ui-vk](https://pkg.ferron-lang.dev/@ferrebar/ui-vk) · `anvil add ferrebar/ui-vk`
+
+A Vulkan painter for Ferron's [UI scene](https://github.com/ferrebar/ui/blob/main/src/scene.fer). It records
 into the host's command buffer. The package has no window, queue submission
 or event loop.
 
@@ -13,7 +15,7 @@ a large preview and three individually parameterized thumbnails. A shared
 clock drives the shader. The text uses the same glyph atlas as desktop UI.
 
 Use Ferron 0.11.0-alpha.5 and a Vulkan driver. For the gallery, also install
-GLFW, the [ui_text](../ui_text/README.md) dependencies, `glslc` and
+GLFW, the [ui_text](https://github.com/ferrebar/ui-text/blob/main/README.md) dependencies, `glslc` and
 `spirv-val` from SPIRV-Tools.
 
 ```sh
@@ -35,14 +37,14 @@ selects the embedded `sky.spv`, revision zero. To edit a scratch copy, run
 
 ## Integrate with an existing pass
 
-A sibling game can use these dependencies.
+Add the packages that your application imports.
 
 ```toml
 [dependencies]
-ui_vk = { path = "../ui_vk" }
-ui = { path = "../ui" }
-draw = { path = "../draw" }
-vulkan = { path = "../../libs/vulkan" }
+ui_vk = { package = "ferrebar/ui-vk", version = "^0.1.0" }
+ui = { package = "ferrebar/ui", version = "^0.1.0" }
+draw = { package = "ferrebar/draw", version = "^0.1.0" }
+vulkan = { package = "ferron-lang/vulkan", version = "^0.2.2" }
 ```
 
 Create the painter once per device and compatible render pass. Use one
