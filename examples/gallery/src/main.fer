@@ -1,0 +1,312 @@
+// Live editing a fragment function. The host always owns the pass and submits.
+use std.bytes.Bytes
+use std.env.Env
+use std.fs.Path
+use std.image.png
+use std.time.{Duration, Instant}
+use glfw.input.{Action, Key, MouseButton}
+use glfw.library.Glfw
+use glfw.window.{Event, Window}
+use pkg.art.{WIDTH, HEIGHT, hit, paint}
+use ui_text.typeface.Typeface
+use ui_vk.{Painter, Material, MaterialSpec, Prepared}
+use vkx.device.{DisplayDevice, open_display, open_offscreen}
+use vkx.frame.{Begin, FRAMES_IN_FLIGHT, Target}
+use vulkan.capture.{CAPTURE_FORMAT, Capture}
+use vulkan.command.{ClearValue, CommandBuffer, CommandPool}
+use vulkan.device.{Device, Submit}
+use vulkan.error.VulkanError
+use vulkan.pipeline.{Attachment, Framebuffer, RenderPass}
+use vulkan.sync.Fence
+use vulkan.sys.vulkan_core.{VkFormat, VkImageLayout}
+
+#[embed("../sky.spv")]
+const FALLBACK: Bytes
+const USAGE: String = "gallery [--source FILE] [--capture FILE | --frames N]"
+
+struct Failure {
+  message: String,
+}
+
+impl Display for Failure {
+  fn to_string(self) -> String {
+    return self.message
+  }
+}
+impl FromError[VulkanError] for Failure {
+  fn from_error(error: VulkanError) -> Failure {
+    return Failure { message: "Vulkan: {error}" }
+  }
+}
+
+struct Studio {
+  font: Typeface,
+  atlas: Int,
+  path: Path,
+  source: Option[String],
+  shader: Material,
+  revision: Int,
+  failed: Bool,
+  index: Int,
+  paused: Bool,
+  time: f64,
+  last: Instant,
+  checked: Instant,
+  frames: Int,
+}
+
+impl Studio {
+  fn new(env: Env, path: Path) -> Result[Studio, Failure] {
+    let font = Typeface.family("Adwaita Sans")
+    if !font.is_ready() {
+      return Err(Failure { message: "Could not load a system font" })
+    }
+    let shader = Material.load(env.fs, env.process, "sky.spv", FALLBACK, MaterialSpec.new(true)).map_err(|e| Failure { message: e })?
+    return Ok(
+      Studio {
+        font: move font,
+        atlas: 0,
+        path: path,
+        source: None,
+        shader: shader,
+        revision: 0,
+        failed: false,
+        index: 0,
+        paused: false,
+        time: 1.25,
+        last: env.clock.now(),
+        checked: env.clock.now(),
+        frames: 0
+      }
+    )
+  }
+
+  fn attach(mut self, env: Env, device: Device, pass: RenderPass, format: VkFormat, slots: Int) -> Result[Painter, VulkanError] {
+    self.atlas = 0
+    var painter = Painter.new(device, pass, format, slots, 4096, [])?
+    painter.install(device, 2, self.shader)?
+    if self.revision==0 {
+      self.reload(env, device, mut painter)
+    }
+    return Ok(move painter)
+  }
+
+  // Publish only a fully validated material. A failed edit keeps the exact
+  // pipeline used for the previous scene, even across swapchain recreation.
+  fn reload(mut self, env: Env, device: Device, painter: mut Painter) -> Unit {
+    self.checked = env.clock.now()
+    let source = match env.fs.read_text(self.path) {
+      Ok(text) => text
+      Err(error) => {
+        if self.source.is_some() || !self.failed {
+          env.console.print("Keeping revision {self.revision}: {error}")
+        }
+        self.source = None
+        self.failed = true
+        return
+      }
+    }
+    if self.source==Some(source) {
+      return
+    }
+    self.source = Some(source)
+    let candidate = match Material.compile(env.fs, env.process, "{self.path}", source, MaterialSpec.new(true)) {
+      Ok(material) => material
+      Err(error) => {
+        self.failed = true
+        env.console.print("Keeping revision {self.revision}: {error}")
+        return
+      }
+    }
+    match painter.install(device, 2, candidate) {
+      Ok(_) => {
+        self.shader = candidate
+        self.revision += 1
+        self.failed = false
+        env.console.print("Loaded {self.path} revision {self.revision}")
+      }
+      Err(error) => {
+        self.failed = true
+        env.console.print("Keeping revision {self.revision}: {error}")
+      }
+    }
+  }
+
+  fn input(mut self, window: Window, events: List[Event]) -> Unit {
+    for event in events {
+      match event {
+        Event.KeyInput(key, _, Action.Press, _) if key==Key.ESCAPE => window.set_should_close(true)
+        Event.KeyInput(key, _, Action.Press, _) if key==Key.SPACE => self.paused = !self.paused
+        Event.KeyInput(key, _, Action.Press, _) if key==Key.RIGHT => self.index = (self.index + 1)%3
+        Event.KeyInput(key, _, Action.Press, _) if key==Key.LEFT => self.index = (self.index + 2)%3
+        Event.MouseInput(button, Action.Press, _) if button==MouseButton.LEFT => {
+          let size = window.size()
+          let mouse = window.cursor_pos()
+          let item = hit(size.0, size.1, mouse.0, mouse.1)
+          if item==3 {
+            self.paused = !self.paused
+          }
+          if item>=0 && item<3 {
+            self.index = item
+          }
+        }
+        _ => {
+        }
+      }
+    }
+  }
+
+  fn record(
+    mut self,
+    device: Device,
+    cmd: CommandBuffer,
+    slot: Int,
+    pass: RenderPass,
+    fb: Framebuffer,
+    painter: mut Painter
+  ) -> Result[Prepared, VulkanError] {
+    let width = fb.width()
+    let height = fb.height()
+    let scene = paint(self.font, width, height, self.index, self.paused, self.revision, self.failed)
+    if self.font.revision()!=self.atlas {
+      for i in 0..self.font.pages() {
+        if self.font.version(i + 1)>self.atlas {
+          painter.set_image(i + 1, self.font.image(i + 1))?
+        }
+      }
+      self.atlas = self.font.revision()
+    }
+    let frame = painter.prepare(device, cmd, slot, scene, width, height, self.time.to_f32())?
+    cmd.begin_render_pass(pass, fb, [ClearValue.Color(0.004f32, 0.006f32, 0.013f32, 1.0f32)])
+    painter.record(cmd, frame)?
+    cmd.end_render_pass()
+    return Ok(frame)
+  }
+}
+
+fn capture(env: Env, studio: mut Studio, file: String) -> Result[Unit, Failure] {
+  let gpu = open_offscreen("Lumen")?
+  let shot = Capture.new(gpu.device, WIDTH, HEIGHT)?
+  let pass = RenderPass.new(gpu.device, [Attachment.color(CAPTURE_FORMAT, VkImageLayout.TransferSrcOptimal)])?
+  let fb = Framebuffer.new(gpu.device, pass, [shot.view()], WIDTH, HEIGHT)?
+  var painter = studio.attach(env, gpu.device, pass, CAPTURE_FORMAT, 1)?
+  let pool = CommandPool.new(gpu.device, gpu.family, 0u32)?
+  let cmd = pool.allocate()?
+  cmd.begin(0u32)?
+  let frame = studio.record(gpu.device, cmd, 0, pass, fb, mut painter)?
+  shot.record_copy(cmd)
+  cmd.end()?
+  let done = Fence.new(gpu.device, false)?
+  gpu.device.queue(gpu.family, 0).submit(Submit.of(cmd.id()), done)?
+  done.wait()?
+  env.fs.write_bytes(Path.from(file), png.encode_rgb(shot.pixels()?)).map_err(|e|Failure { message: "{file}: {e}" })?
+  env.console.print("{file} · {frame.draws} draws · {frame.instances} instances")
+  return Ok(Unit)
+}
+
+fn draw(
+  env: Env,
+  studio: mut Studio,
+  window: Window,
+  gpu: DisplayDevice,
+  target: mut Target,
+  pass: RenderPass,
+  buffers: List[Framebuffer],
+  painter: mut Painter,
+  limit: Int
+) -> Result[Unit, VulkanError] {
+  while !window.should_close() && (limit==0 || studio.frames<limit) {
+    let events = if studio.paused {
+      window.wait_events_timeout(Duration.milliseconds(200))
+    } else {
+      window.poll_events()
+    }
+    studio.input(window, events)
+    if window.should_close() {
+      break
+    }
+    if env.clock.since(studio.checked).as_milliseconds()>=250 {
+      studio.reload(env, gpu.device, mut painter)
+    }
+    if !studio.paused {
+      studio.time += env.clock.since(studio.last).as_seconds_f64().min(0.05)
+    }
+    studio.last = env.clock.now()
+    let size = window.framebuffer_size()
+    match target.begin(size.0, size.1)? {
+      Begin.Suspended => studio.input(window, window.wait_events_timeout(Duration.milliseconds(100)))
+      Begin.Recreate => break
+      Begin.Ready(slot, image) => {
+        let frame = studio.record(gpu.device, target.slots[slot].command, slot, pass, buffers[image], mut painter)?
+        let rebuild = target.finish()?
+        painter.submitted(frame)?
+        studio.frames += 1
+        if rebuild {
+          break
+        }
+      }
+    }
+  }
+  return Ok(Unit)
+}
+
+fn windowed(env: Env, studio: mut Studio, limit: Int) -> Result[Unit, Failure] {
+  let glfw = Glfw.init().map_err(|e| Failure { message: "GLFW: {e}" })?
+  let window = glfw.create_window(WIDTH, HEIGHT, "Lumen | Shader gallery").map_err(|e|Failure { message: "GLFW: {e}" })?
+  let gpu = open_display("Lumen", glfw, window).map_err(|e| Failure { message: "{e}" })?
+  while !window.should_close() && (limit==0 || studio.frames<limit) {
+    let size = window.framebuffer_size()
+    var target = match Target.new(gpu, size.0, size.1, limit>0) {
+      Ok(result) => move result
+      Err(VulkanError.OutOfDate) => {
+        studio.input(window, window.wait_events_timeout(Duration.milliseconds(100)))
+        continue
+      }
+      Err(error) => return Err(Failure { message: "{error}" })
+    }
+    let width = target.swapchain.width()
+    let height = target.swapchain.height()
+    let format = target.swapchain.format()
+    let pass = RenderPass.new(gpu.device, [Attachment.color(format, VkImageLayout.PresentSrcKhr)])?
+    var painter = studio.attach(env, gpu.device, pass, format, FRAMES_IN_FLIGHT)?
+    var buffers: List[Framebuffer] = []
+    for i in 0..target.views.len() {
+      buffers.push(Framebuffer.new(gpu.device, pass, [target.views[i].id()], width, height)?)
+    }
+    let result = draw(env, mut studio, window, gpu, mut target, pass, buffers, mut painter, limit)
+    gpu.device.wait_idle()?
+    result?
+  }
+  env.console.print("{studio.frames} frames")
+  return Ok(Unit)
+}
+
+fn main(env: Env) -> Result[Unit, Failure] {
+  let args = env.args.values()
+  var offset = 0
+  var path = Path.from("sky.glsl")
+  if args.len()>=2 && args[0]=="--source" {
+    path = Path.from(args[1])
+    offset = 2
+  }
+  if args.contains("--help") {
+    env.console.print(USAGE)
+    return Ok(Unit)
+  }
+  var studio = Studio.new(env, path)?
+  if args.len()==offset {
+    return windowed(env, mut studio, 0)
+  }
+  if args.len()==offset + 2 {
+    if args[offset]=="--capture" {
+      return capture(env, mut studio, args[offset + 1])
+    }
+    if args[offset]=="--frames" {
+      let frames = Int.parse(args[offset + 1]).unwrap_or(0)
+      if frames>0 {
+        return windowed(env, mut studio, frames)
+      }
+    }
+  }
+  return Err(Failure { message: USAGE })
+}

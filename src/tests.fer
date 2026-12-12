@@ -1,0 +1,598 @@
+use pkg.gpu.Upload
+use vulkan.descriptor.{DescriptorBinding, DescriptorSetLayout}
+use vulkan.image.{Image, ImageView, Sampler}
+use vulkan.memory.DeviceMemory
+use vulkan.sys.vulkan_core.{
+  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+  VK_IMAGE_ASPECT_DEPTH_BIT,
+  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+}
+use vulkan.sys.vulkan_core.{VK_SHADER_STAGE_FRAGMENT_BIT, VkDescriptorType}
+use std.test.TestContext
+use std.bytes.Bytes
+use std.image.{Pixel, Rgb, Rgba, RgbaBuilder}
+use draw.{Color, Rect}
+use pkg.{Material, MaterialSpec, Painter, Prepared}
+use ui.scene.{Kind, Primitive, Scene}
+use vulkan.capture.{CAPTURE_FORMAT, Capture}
+use vulkan.command.{ClearValue, CommandPool}
+use vulkan.device.{Device, DeviceInfo, Submit}
+use vulkan.instance.{Instance, InstanceInfo}
+use vulkan.pipeline.{Attachment, Framebuffer, RenderPass}
+use vulkan.sync.Fence
+use vulkan.sys.vulkan_core.{VK_QUEUE_GRAPHICS_BIT, VkFormat, VkImageLayout}
+
+const RED: Color = Color.rgba(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+const GREEN: Color = Color.rgba(0.0f32, 1.0f32, 0.0f32, 1.0f32)
+const BLUE: Color = Color.rgba(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+const WHITE: Color = Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+
+fn bounds(x: Int, y: Int, w: Int, h: Int) -> Rect {
+  return Rect.new(x.to_f64().to_f32(), y.to_f64().to_f32(), w.to_f64().to_f32(), h.to_f64().to_f32())
+}
+
+struct Host {
+  painter: Painter,
+  pass: RenderPass,
+  pool: CommandPool,
+  device: Device,
+  instance: Instance,
+  family: Int,
+}
+
+struct Shot {
+  frame: Prepared,
+  rgb: Rgb,
+}
+
+impl Shot {
+  fn at(self, x: Int, y: Int) -> Pixel {
+    return self.rgb.get(x, y).expect_some("pixel")
+  }
+}
+
+fn host() -> Host {
+  let instance = Instance.new(InstanceInfo.new("ui_vk")).expect_ok("instance")
+  let gpu = instance.preferred_gpu().expect_ok("GPU")
+  let family = gpu.find_queue_family(VK_QUEUE_GRAPHICS_BIT).expect_ok("graphics").index
+  let device = Device.new(gpu, DeviceInfo.new(family)).expect_ok("device")
+  let pool = CommandPool.new(device, family, 0u32).expect_ok("pool")
+  let pass = RenderPass.new(device, [Attachment.color(CAPTURE_FORMAT, VkImageLayout.TransferSrcOptimal)]).expect_ok("pass")
+  let painter = Painter.new(device, pass, CAPTURE_FORMAT, 2, 256, []).expect_ok("painter")
+  return Host {
+    painter: move painter,
+    pass: move pass,
+    pool: move pool,
+    device: move device,
+    instance: move instance,
+    family: family
+  }
+}
+
+impl Host {
+  fn render(mut self, scene: Scene, slot: Int) -> Shot {
+    let capture = Capture.new(self.device, scene.width, scene.height).expect_ok("capture")
+    let fb = Framebuffer.new(self.device, self.pass, [capture.view()], scene.width, scene.height).expect_ok("framebuffer")
+    let cmd = self.pool.allocate().expect_ok("cmd")
+    cmd.begin(0u32).expect_ok("begin")
+    let frame = self.painter.prepare(self.device, cmd, slot, scene, scene.width, scene.height, 0.25f32).expect_ok("prepare")
+    cmd.begin_render_pass(self.pass, fb, [ClearValue.Color(0.0f32, 0.0f32, 0.0f32, 1.0f32)])
+    self.painter.record(cmd, frame).expect_ok("record")
+    cmd.end_render_pass()
+    capture.record_copy(cmd)
+    cmd.end().expect_ok("end")
+    let done = Fence.new(self.device, false).expect_ok("fence")
+    self.device.queue(self.family, 0).submit(Submit.of(cmd.id()), done).expect_ok("submit")
+    self.painter.submitted(frame).expect_ok("ack")
+    done.wait().expect_ok("wait")
+    return Shot { frame: frame, rgb: capture.pixels().expect_ok("readback") }
+  }
+}
+
+#[test("rounded gradient, border, shadow, glyph coverage and image alpha")]
+fn primitives() -> Unit {
+  var h = host()
+  h.painter.set_image(1, Rgba.new(1, 1, Pixel.rgba(0u8, 0u8, 255u8, 128u8))).expect_ok("image")
+  var scene = Scene.new(96, 32)
+  var panel = Primitive.new(bounds(0, 0, 32, 32), RED)
+  panel.bottom = BLUE
+  panel.stroke = 2.0f32
+  panel.border = GREEN
+  panel.radius = 10.0f32
+  scene.add(panel)
+  var shadow = Primitive.new(bounds(40, 8, 16, 16), WHITE)
+  shadow.kind = Kind.Shadow
+  shadow.blur = 3.0f32
+  scene.add(shadow)
+  scene.glyph(1, bounds(64, 0, 16, 32), Rect.full_uv(), RED)
+  var image = Primitive.new(bounds(80, 0, 16, 32), WHITE)
+  image.kind = Kind.Image
+  image.texture = 1
+  scene.add(image)
+  let shot = h.render(scene, 0)
+  expect.equal(shot.frame.draws, 2)
+  expect.equal(shot.at(0, 0).g, 0u8)
+  expect.equal(shot.at(16, 0).g, 255u8)
+  expect.equal(shot.at(16, 5).r > shot.at(16, 5).b, true)
+  expect.equal(shot.at(16, 26).b > shot.at(16, 26).r, true)
+  expect.equal(shot.at(38, 16).r>0u8 && shot.at(38, 16).r<shot.at(40, 16).r, true)
+  expect.equal(shot.at(70, 5).r>=186u8 && shot.at(70, 5).r<=190u8, true)
+  expect.equal(shot.at(90, 5).b>=186u8 && shot.at(90, 5).b<=190u8, true)
+}
+
+fn material(id: Int, area: Rect, tint: Color, params: List[f32]) -> Primitive {
+  var p = Primitive.new(area, tint)
+  p.kind = Kind.Material
+  p.material = id
+  p.params = params
+  return p
+}
+
+#[test("meter 0, 50, 100 percent share one draw across different parameters")]
+fn meter() -> Unit {
+  var h = host()
+  var scene = Scene.new(400, 96)
+  for i in 0..3 {
+    scene.add(material(1, bounds(0, i * 32, 400, 32), WHITE, [i.to_f64().to_f32() * 0.5f32]))
+  }
+  let shot = h.render(scene, 0)
+  expect.equal(shot.frame.draws, 1)
+  for i in 0..40 {
+    let x = i * 10 + 5
+    expect.equal(shot.at(x, 16).r>=108u8 && shot.at(x, 16).r<=114u8, true)
+    expect.equal(shot.at(x, 48).r>200u8, i<20)
+    expect.equal(shot.at(x, 80).r, 255u8)
+  }
+  expect.equal(shot.at(0, 80).r, 0u8)
+}
+
+#[test("nested scissors and rounded masks with translated offscreen origins")]
+fn clips() -> Unit {
+  var h = host()
+  var scene = Scene.new(96, 64)
+  scene.push_clip(bounds(10, 6, 60, 54))
+  scene.push_mask(bounds(20, 12, 40, 40), 16.0f32)
+  scene.begin_layer(bounds(15, 5, 50, 50), 1.0f32, 0.0f32)
+  scene.push_mask(bounds(20, 12, 30, 36), 10.0f32)
+  scene.fill(bounds(0, 0, 96, 64), RED)
+  scene.pop_clip()
+  scene.end_layer()
+  scene.pop_clip()
+  scene.fill(bounds(0, 0, 11, 64), GREEN)
+  scene.pop_clip()
+  let shot = h.render(scene, 0)
+  expect.equal(shot.at(35, 27).r, 255u8)
+  expect.equal(shot.at(21, 13).r, 0u8)
+  expect.equal(shot.at(48, 13).r, 0u8)
+  expect.equal(shot.at(54, 25).r, 0u8)
+  expect.equal(shot.at(9, 25).g, 0u8)
+  expect.equal(shot.at(10, 25).g, 255u8)
+  expect.equal(shot.at(10, 60).g, 0u8)
+}
+
+#[test("group alpha composites overlapping children once, nested groups multiply")]
+fn isolation() -> Unit {
+  var h = host()
+  var scene = Scene.new(64, 32)
+  scene.begin_layer(bounds(8, 4, 44, 24), 0.5f32, 0.0f32)
+  scene.fill(bounds(0, 0, 32, 32), RED)
+  scene.fill(bounds(20, 0, 28, 32), BLUE)
+  scene.begin_layer(bounds(36, 8, 8, 8), 0.5f32, 0.0f32)
+  scene.fill(bounds(36, 8, 8, 8), GREEN)
+  scene.end_layer()
+  scene.end_layer()
+  let shot = h.render(scene, 0)
+  expect.equal(shot.frame.layer_passes, 2)
+  expect.equal(shot.frame.fallbacks, 0)
+  expect.equal(shot.frame.layer_bytes>0 && shot.frame.layer_bytes<=33554432, true)
+  expect.equal(shot.at(6, 10).r, 0u8)
+  expect.equal(shot.at(10, 10).r>=186u8 && shot.at(10, 10).r<=190u8, true)
+  let overlap = shot.at(24, 10)
+  expect.equal(overlap.r, 0u8)
+  expect.equal(overlap.b>=186u8 && overlap.b<=190u8, true)
+  let inner = shot.at(38, 10)
+  expect.equal(inner.g>=135u8 && inner.g<=139u8 && inner.b>=135u8 && inner.b<=139u8, true)
+  h.painter.set_layer_budget(1)
+  let flat = h.render(scene, 0)
+  expect.equal(flat.frame.layer_passes, 0)
+  expect.equal(flat.frame.fallbacks, 2)
+  expect.equal(flat.frame.layer_bytes, 0)
+  expect.equal(flat.at(24, 10).r>0u8, true)
+  expect.equal(flat.at(6, 10).r, 0u8)
+}
+
+#[test("padded two-pass blur respects painter order, backdrop has a solid fallback")]
+fn effects() -> Unit {
+  var h = host()
+  var scene = Scene.new(80, 60)
+  scene.fill(bounds(0, 0, 80, 60), BLUE)
+  scene.begin_layer(bounds(32, 20, 16, 16), 1.0f32, 3.0f32)
+  scene.fill(bounds(32, 20, 16, 16), RED)
+  scene.end_layer()
+  scene.fill(bounds(36, 24, 4, 4), GREEN)
+  var glass = Primitive.new(bounds(0, 0, 8, 8), WHITE)
+  glass.kind = Kind.Backdrop
+  glass.blur = 3.0f32
+  scene.add(glass)
+  let shot = h.render(scene, 0)
+  expect.equal(shot.frame.layer_passes, 2)
+  expect.equal(shot.frame.fallbacks, 1)
+  expect.equal(shot.at(1, 1), Pixel.rgb(255u8, 255u8, 255u8))
+  expect.equal(shot.at(38, 26), Pixel.rgb(0u8, 255u8, 0u8))
+  expect.equal(shot.at(29, 28).r>0u8 && shot.at(29, 28).r<shot.at(32, 28).r, true)
+  expect.equal(shot.at(40, 17).r>0u8 && shot.at(40, 17).r<shot.at(40, 20).r, true)
+  expect.equal(shot.at(21, 28), Pixel.rgb(0u8, 0u8, 255u8))
+}
+
+#[test("A/B/A order, custom parameters, clock policy and rejected replacement")]
+fn materials(context: TestContext) -> Unit {
+  var h = host()
+  let spec = MaterialSpec.new(true)
+  let source = "return vec4(params[3].w, seconds, tint.b, 1.0);"
+  let custom = Material.compile(context.fs, context.process, "custom.glsl", source, spec).expect_ok("valid shader")
+  h.painter.install(h.device, 2, custom).expect_ok("install")
+  var scene = Scene.new(32, 16)
+  scene.fill(bounds(0, 0, 16, 16), RED)
+  var values: List[f32] = []
+  for _ in 0..15 {
+    values.push(0.0f32)
+  }
+  values.push(0.5f32)
+  scene.add(material(2, bounds(8, 0, 16, 16), BLUE, values))
+  scene.fill(bounds(16, 0, 16, 16), GREEN)
+  let shot = h.render(scene, 0)
+  expect.equal(shot.frame.draws, 3)
+  expect.equal(shot.frame.animated, true)
+  expect.equal(shot.at(5, 5).r, 255u8)
+  expect.equal(shot.at(19, 5).g, 255u8)
+  let custom_pixel = shot.at(12, 5)
+  expect.equal(custom_pixel.r>=186u8 && custom_pixel.r<=190u8, true)
+  expect.equal(custom_pixel.g>=135u8 && custom_pixel.g<=139u8, true)
+  expect.equal(custom_pixel.b, 255u8)
+  let bad = Material.compile(context.fs, context.process, "bad.glsl", "return broken;", spec).expect_err("bad shader")
+  expect.equal(bad.contains("bad.glsl"), true)
+  var invalid = spec
+  invalid.offsets = [0, 16, 32, 48]
+  expect.equal(Material.load(context.fs, context.process, "bad.spv", custom.spirv(), invalid).is_err(), true)
+  expect.equal(
+    Material.load(context.fs, context.process, "truncated.spv", Bytes.from([0u8]), spec).is_err(),
+    true
+  )
+  expect.equal(h.render(scene, 1).at(12, 5), custom_pixel)
+  let revised = Material.load(context.fs, context.process, "custom.spv", custom.spirv(), MaterialSpec.new(false)).expect_ok("load")
+  h.painter.install(h.device, 2, revised).expect_ok("replace")
+  let still = h.render(scene, 0)
+  expect.equal(still.at(12, 5).g, 0u8)
+  expect.equal(still.frame.animated, false)
+}
+
+#[test("failed preflight leaves an empty command buffer reusable and rejects stale slots")]
+fn preflight() -> Unit {
+  var h = host()
+  expect.equal(Painter.new(h.device, h.pass, VkFormat.R8G8B8A8Unorm, 1, 8, []).is_err(), true)
+  let cmd = h.pool.allocate().expect_ok("cmd")
+  cmd.begin(0u32).expect_ok("begin")
+  var scene = Scene.new(8, 8)
+  expect.equal(h.painter.prepare(h.device, cmd, -1, scene, 8, 8, 0.0f32).is_err(), true)
+  expect.equal(h.painter.prepare(h.device, cmd, 0, scene, 8, 9, 0.0f32).is_err(), true)
+  scene.begin_layer(bounds(0, 0, 8, 8), 1.0f32, 0.0f32)
+  expect.equal(h.painter.prepare(h.device, cmd, 0, scene, 8, 8, 0.0f32).is_err(), true)
+  scene.end_layer()
+  scene.glyph(1, bounds(0, 0, 8, 8), Rect.full_uv(), RED)
+  expect.equal(h.painter.prepare(h.device, cmd, 0, scene, 8, 8, 0.0f32).is_err(), true)
+  scene = Scene.new(8, 8)
+  for _ in 0..5 {
+    scene.push_mask(bounds(0, 0, 8, 8), 2.0f32)
+  }
+  scene.fill(bounds(0, 0, 8, 8), BLUE)
+  for _ in 0..5 {
+    scene.pop_clip()
+  }
+  expect.equal(h.painter.prepare(h.device, cmd, 0, scene, 8, 8, 0.0f32).is_err(), true)
+  scene = Scene.new(8, 8)
+  let abandoned = h.painter.prepare(h.device, cmd, 0, scene, 8, 8, 0.0f32).expect_ok("aborted recording")
+  cmd.end().expect_ok("discard")
+  scene.fill(bounds(0, 0, 8, 8), RED)
+  let first = h.render(scene, 0)
+  expect.equal(first.frame.image_uploads, 1)
+  expect.equal(h.painter.submitted(abandoned).is_err(), true)
+  expect.equal(h.painter.record(cmd, abandoned).is_err(), true)
+  let second = h.render(Scene.new(64, 32), 0)
+  expect.equal(second.frame.image_uploads, 0)
+  expect.equal(second.frame.draws, 0)
+  expect.equal(second.at(52, 22), Pixel.rgb(0u8, 0u8, 0u8))
+}
+
+#[test("in-flight images and shader revisions remain pinned on the old slot")]
+fn replacement(context: TestContext) -> Unit {
+  var h = host()
+  let red = Rgba.new(1, 1, Pixel.rgb(255u8, 0u8, 0u8))
+  let blue = Rgba.new(2, 2, Pixel.rgb(0u8, 0u8, 255u8))
+  let spec = MaterialSpec.new(false)
+  let old = Material.compile(context.fs, context.process, "old.glsl", "return texel;", spec).expect_ok("compile")
+  let fresh = Material.compile(context.fs, context.process, "fresh.glsl", "return vec4(texel.b, 1.0, texel.r, 1.0);", spec).expect_ok("compile")
+  h.painter.set_image(1, red).expect_ok("add")
+  h.painter.install(h.device, 2, old).expect_ok("initial")
+  var scene = Scene.new(16, 16)
+  var p = material(2, bounds(0, 0, 16, 16), WHITE, [])
+  p.texture = 1
+  scene.add(p)
+  let capture = Capture.new(h.device, 16, 16).expect_ok("capture")
+  let fb = Framebuffer.new(h.device, h.pass, [capture.view()], 16, 16).expect_ok("framebuffer")
+  let cmd = h.pool.allocate().expect_ok("command")
+  cmd.begin(0u32).expect_ok("begin")
+  let frame = h.painter.prepare(h.device, cmd, 0, scene, 16, 16, 0.0f32).expect_ok("prepare")
+  cmd.begin_render_pass(h.pass, fb, [ClearValue.Color(0.0f32, 0.0f32, 0.0f32, 1.0f32)])
+  h.painter.record(cmd, frame).expect_ok("record")
+  cmd.end_render_pass()
+  capture.record_copy(cmd)
+  cmd.end().expect_ok("end")
+  let done = Fence.new(h.device, false).expect_ok("fence")
+  h.device.queue(h.family, 0).submit(Submit.of(cmd.id()), done).expect_ok("submit")
+  h.painter.submitted(frame).expect_ok("ack")
+  h.painter.set_image(1, blue).expect_ok("replace image")
+  for _ in 0..4 {
+    h.painter.install(h.device, 2, fresh).expect_ok("replace")
+  }
+  let second = h.render(scene, 1)
+  done.wait().expect_ok("wait")
+  let first = capture.pixels().expect_ok("readback")
+  expect.equal(first.get(5, 5), Some(Pixel.rgb(255u8, 0u8, 0u8)))
+  expect.equal(second.at(5, 5), Pixel.rgb(255u8, 255u8, 0u8))
+  let reused = h.render(scene, 0)
+  expect.equal(reused.frame.image_uploads, 1)
+  expect.equal(reused.at(5, 5), second.at(5, 5))
+  expect.equal(h.render(scene, 0).frame.image_uploads, 0)
+}
+
+#[test("a separate host backdrop is blurred in viewport space and clipped to a rounded surface")]
+fn backdrop() -> Unit {
+  var h = host()
+  let sampler = Sampler.linear(h.device).expect_ok("sampler")
+  let bindings = DescriptorSetLayout.new(
+    h.device,
+    [
+      DescriptorBinding {
+        binding: 0,
+        kind: VkDescriptorType.CombinedImageSampler,
+        count: 1,
+        stages: VK_SHADER_STAGE_FRAGMENT_BIT
+      },
+    ]
+  ).expect_ok("layout")
+  var data = RgbaBuilder.new(64, 32, Pixel.rgb(255u8, 0u8, 0u8))
+  for y in 0..32 {
+    for x in 32..64 {
+      data.set(x, y, Pixel.rgb(0u8, 0u8, 255u8))
+    }
+  }
+  let source = Upload.new(h.device, bindings, sampler, data.build(), 1).expect_ok("host image")
+  let capture = Capture.new(h.device, 64, 32).expect_ok("capture")
+  let fb = Framebuffer.new(h.device, h.pass, [capture.view()], 64, 32).expect_ok("framebuffer")
+  let cmd = h.pool.allocate().expect_ok("command")
+  cmd.begin(0u32).expect_ok("begin")
+  source.record(cmd)
+  var scene = Scene.new(64, 32)
+  var p = Primitive.new(bounds(16, 4, 32, 24), GREEN)
+  p.kind = Kind.Backdrop
+  p.blur = 2.0f32
+  p.radius = 8.0f32
+  scene.add(p)
+  let frame = h.painter.prepare_with_backdrop(h.device, cmd, 0, scene, 64, 32, 0.0f32, source.texture.view).expect_ok("backdrop")
+  cmd.begin_render_pass(h.pass, fb, [ClearValue.Color(0.0f32, 0.0f32, 0.0f32, 1.0f32)])
+  h.painter.record(cmd, frame).expect_ok("record")
+  cmd.end_render_pass()
+  capture.record_copy(cmd)
+  cmd.end().expect_ok("end")
+  let done = Fence.new(h.device, false).expect_ok("fence")
+  h.device.queue(h.family, 0).submit(Submit.of(cmd.id()), done).expect_ok("submit")
+  done.wait().expect_ok("wait")
+  let shot = Shot { frame: frame, rgb: capture.pixels().expect_ok("readback") }
+  expect.equal(frame.fallbacks, 0)
+  expect.equal(frame.layer_passes, 2)
+  expect.equal(shot.at(16, 4).r, 0u8)
+  expect.equal(shot.at(16, 16).r, 255u8)
+  expect.equal(shot.at(31, 16).b>90u8 && shot.at(31, 16).r>90u8, true)
+  expect.equal(shot.at(45, 16).b, 255u8)
+  expect.equal(shot.at(48, 16).b, 0u8)
+}
+
+#[embed("../shaders/ui.vert.spv")]
+const WRONG_STAGE: Bytes
+
+#[test("shader interface rejects vertex code, bad offsets and malformed SPIR-V")]
+fn validation(context: TestContext) -> Unit {
+  var spec = MaterialSpec.new(false)
+  expect.equal(Material.load(context.fs, context.process, "stage", WRONG_STAGE, spec).is_err(), true)
+  let bad = Bytes.from_latin1("invalid SPIR-V data!")
+  expect.equal(Material.load(context.fs, context.process, "bad", bad, spec).is_err(), true)
+  spec.abi = 2
+  expect.equal(Material.compile(context.fs, context.process, "bad", "return tint;", spec).is_err(), true)
+}
+
+#[test("empty groups and bounded preflight reject oversized parameters and capacity")]
+fn limits() -> Unit {
+  var h = host()
+  var scene = Scene.new(12, 12)
+  scene.begin_layer(bounds(0, 0, 0, 0), 1.0f32, 1.0f32)
+  scene.fill(bounds(0, 0, 12, 12), WHITE)
+  scene.end_layer()
+  let empty = h.render(scene, 0)
+  expect.equal(empty.frame.instances, 0)
+  expect.equal(empty.frame.layer_passes, 0)
+  expect.equal(empty.at(5, 5).r, 0u8)
+  let cmd = h.pool.allocate().expect_ok("command")
+  cmd.begin(0u32).expect_ok("begin")
+  var params: List[f32] = []
+  for _ in 0..17 {
+    params.push(0.0f32)
+  }
+  scene.add(material(1, bounds(0, 0, 12, 12), WHITE, params))
+  expect.equal(h.painter.prepare(h.device, cmd, 0, scene, 12, 12, 0.0f32).is_err(), true)
+  scene = Scene.new(12, 12)
+  for _ in 0..257 {
+    scene.fill(bounds(0, 0, 12, 12), WHITE)
+  }
+  expect.equal(h.painter.prepare(h.device, cmd, 0, scene, 12, 12, 0.0f32).is_err(), true)
+  cmd.end().expect_ok("end")
+}
+
+#[embed("../shaders/meter.frag.spv")]
+const METER_CODE: Bytes
+
+#[test("clock demand excludes hidden, clipped and transparent groups, including nested layers")]
+fn visible_clock(context: TestContext) -> Unit {
+  var h = host()
+  let clock = Material.load(context.fs, context.process, "clock.spv", METER_CODE, MaterialSpec.new(true)).expect_ok("clock")
+  h.painter.install(h.device, 2, clock).expect_ok("register")
+  var scene = Scene.new(16, 16)
+  let p = material(2, bounds(0, 0, 8, 8), RED, [0.5f32])
+  scene.push_clip(bounds(8, 0, 8, 8))
+  scene.add(p)
+  scene.pop_clip()
+  scene.begin_layer(bounds(0, 0, 8, 8), 0.0f32, 0.0f32)
+  scene.add(p)
+  scene.end_layer()
+  scene.add(material(2, bounds(-32, 0, 12, 10), WHITE, []))
+  let hidden = h.render(scene, 0)
+  expect.equal(hidden.frame.animated, false)
+  expect.equal(hidden.frame.draws, 0)
+  scene.begin_layer(bounds(0, 0, 8, 8), 0.4f32, 0.0f32)
+  scene.add(p)
+  scene.end_layer()
+  expect.equal(h.render(scene, 1).frame.animated, true)
+}
+
+#[test("otherwise valid fragment with another sampler binding fails ABI reflection")]
+fn sampler_binding(context: TestContext) -> Unit {
+  var code = METER_CODE.to_list()
+  // OpDecorate <id> Binding 0 becomes Binding 1. The module remains legal SPIR-V.
+  var at = 20
+  while at < code.len() {
+    if code[at]==71u8 && code[at + 2]==4u8 && code[at + 8]==33u8 {
+      code[at + 12] = 1u8
+      break
+    }
+    at += 4 * (Int.from(code[at + 2]) + 256 * Int.from(code[at + 3]))
+  }
+  let reason = Material.load(context.fs, context.process, "foreign.spv", Bytes.from(code), MaterialSpec.new(false)).expect_err("wrong binding")
+  expect.equal(reason.contains("set 0 binding 0"), true)
+}
+
+#[
+  test("depth-equipped game pass and color-only layers use compatible built-in and custom pipelines"),
+]
+fn game_pass(context: TestContext) -> Unit {
+  let h = host()
+  let capture = Capture.new(h.device, 64, 16).expect_ok("capture")
+  let color = Attachment.color(CAPTURE_FORMAT, VkImageLayout.TransferSrcOptimal)
+  let format = VkFormat.D32Sfloat
+  let pass = RenderPass.new(h.device, [color, Attachment.depth(format)]).expect_ok("pass")
+  let depth = Image.new(h.device, format, 64, 16, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT).expect_ok("depth")
+  let memory = DeviceMemory.for_image(h.device, depth, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT).expect_ok("memory")
+  let view = ImageView.new(h.device, depth.id(), format, VK_IMAGE_ASPECT_DEPTH_BIT).expect_ok("depth view")
+  let fb = Framebuffer.new(h.device, pass, [capture.view(), view.id()], 64, 16).expect_ok("framebuffer")
+  var painter = Painter.new(h.device, pass, CAPTURE_FORMAT, 1, 32, []).expect_ok("painter")
+  let shader = Material.compile(context.fs, context.process, "flat.glsl", "return tint;", MaterialSpec.new(false)).expect_ok("compile")
+  painter.install(h.device, 2, shader).expect_ok("install")
+  var scene = Scene.new(64, 16)
+  scene.fill(bounds(0, 0, 16, 16), RED)
+  scene.add(material(2, bounds(16, 0, 16, 16), GREEN, []))
+  scene.begin_layer(bounds(32, 0, 32, 16), 1.0f32, 0.0f32)
+  scene.fill(bounds(32, 0, 16, 16), BLUE)
+  scene.add(material(2, bounds(48, 0, 16, 16), WHITE, []))
+  scene.end_layer()
+  let cmd = h.pool.allocate().expect_ok("command")
+  cmd.begin(0u32).expect_ok("begin")
+  let frame = painter.prepare(h.device, cmd, 0, scene, 64, 16, 0.0f32).expect_ok("prepare")
+  cmd.begin_render_pass(pass, fb, [ClearValue.Color(0.0f32, 0.0f32, 0.0f32, 1.0f32), ClearValue.DepthStencil(0.0f32, 0)])
+  painter.record(cmd, frame).expect_ok("record")
+  cmd.end_render_pass()
+  capture.record_copy(cmd)
+  cmd.end().expect_ok("end")
+  let done = Fence.new(h.device, false).expect_ok("fence")
+  h.device.queue(h.family, 0).submit(Submit.of(cmd.id()), done).expect_ok("submit")
+  done.wait().expect_ok("wait")
+  let shot = Shot { frame: frame, rgb: capture.pixels().expect_ok("readback") }
+  expect.equal(memory.size()>0, true)
+  expect.equal(shot.at(8, 8), Pixel.rgb(255u8, 0u8, 0u8))
+  expect.equal(shot.at(24, 8), Pixel.rgb(0u8, 255u8, 0u8))
+  expect.equal(shot.at(40, 8), Pixel.rgb(0u8, 0u8, 255u8))
+  expect.equal(shot.at(56, 8), Pixel.rgb(255u8, 255u8, 255u8))
+}
+
+#[test("host-owned image views keep UVs and stay pinned across replacement until the slot returns")]
+fn import_views() -> Unit {
+  var h = host()
+  let sampler = Sampler.linear(h.device).expect_ok("sampler")
+  let bindings = DescriptorSetLayout.new(
+    h.device,
+    [
+      DescriptorBinding {
+        binding: 0,
+        kind: VkDescriptorType.CombinedImageSampler,
+        count: 1,
+        stages: VK_SHADER_STAGE_FRAGMENT_BIT
+      },
+    ]
+  ).expect_ok("layout")
+  let red = Pixel.rgb(255u8, 0u8, 0u8)
+  let blue = Pixel.rgb(0u8, 0u8, 255u8)
+  let green = Pixel.rgb(0u8, 255u8, 0u8)
+  let white = Pixel.rgb(255u8, 255u8, 255u8)
+  var data = RgbaBuilder.new(2, 2, red)
+  data.set(1, 0, blue)
+  data.set(1, 1, green)
+  let original = Upload.new(h.device, bindings, sampler, data.build(), 1).expect_ok("original")
+  let replacement = Upload.new(h.device, bindings, sampler, Rgba.new(1, 1, green), 2).expect_ok("replacement")
+  let capture = Capture.new(h.device, 4, 2).expect_ok("capture")
+  let fb = Framebuffer.new(h.device, h.pass, [capture.view()], 4, 2).expect_ok("framebuffer")
+  let cmd = h.pool.allocate().expect_ok("command")
+  cmd.begin(0u32).expect_ok("begin")
+  original.record(cmd)
+  replacement.record(cmd)
+  expect.equal(h.painter.import_image(h.device, 0, original.texture.view).is_err(), true)
+  expect.equal(h.painter.import_image(h.device, 2, original.texture.view).is_err(), true)
+  h.painter.import_image(h.device, 1, original.texture.view).expect_ok("bind GPU image")
+  h.painter.set_image(2, Rgba.new(1, 1, white)).expect_ok("adjacent CPU image")
+  var scene = Scene.new(4, 2)
+  var p = Primitive.new(bounds(0, 0, 2, 2), WHITE)
+  p.kind = Kind.Image
+  p.texture = 1
+  p.uv = Rect.new(1.0f32, 0.0f32, -1.0f32, 1.0f32)
+  scene.add(p)
+  p.texture = 2
+  p.rect = bounds(2, 0, 2, 2)
+  scene.add(p)
+  let frame = h.painter.prepare(h.device, cmd, 0, scene, 4, 2, 0.0f32).expect_ok("prepare")
+  expect.equal(frame.image_uploads, 2)
+  h.painter.import_image(h.device, 1, replacement.texture.view).expect_ok("change after prepare")
+  cmd.begin_render_pass(h.pass, fb, [ClearValue.Color(0.0f32, 0.0f32, 0.0f32, 1.0f32)])
+  h.painter.record(cmd, frame).expect_ok("record original")
+  cmd.end_render_pass()
+  capture.record_copy(cmd)
+  cmd.end().expect_ok("end")
+  let done = Fence.new(h.device, false).expect_ok("fence")
+  h.device.queue(h.family, 0).submit(Submit.of(cmd.id()), done).expect_ok("submit")
+  h.painter.submitted(frame).expect_ok("ack")
+  for _ in 0..4 {
+    h.painter.import_image(h.device, 1, replacement.texture.view).expect_ok("replace during flight")
+  }
+  let second = h.render(scene, 1)
+  done.wait().expect_ok("wait")
+  let first = capture.pixels().expect_ok("readback")
+  expect.equal(first.get(0, 0), Some(blue))
+  expect.equal(first.get(1, 0), Some(red))
+  expect.equal(first.get(0, 1), Some(green))
+  expect.equal(first.get(3, 1), Some(white))
+  expect.equal(second.at(0, 0), green)
+  expect.equal(second.at(3, 0), white)
+  h.painter.set_image(1, Rgba.new(1, 1, red)).expect_ok("switch to CPU")
+  let local = h.render(scene, 0)
+  expect.equal(local.at(0, 0), red)
+  expect.equal(local.at(2, 0), white)
+  h.painter.import_image(h.device, 1, original.texture.view).expect_ok("switch to GPU")
+  let restored = h.render(scene, 0)
+  expect.equal(restored.at(0, 0), blue)
+  expect.equal(restored.at(2, 0), white)
+}

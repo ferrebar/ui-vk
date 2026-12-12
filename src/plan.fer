@@ -1,0 +1,316 @@
+// Preflight the whole scene before touching a command buffer. Task zero is
+// the host pass. Other tasks are emitted in postorder during prepare().
+use draw.{Clip, Color, Rect}
+use ui.scene.{Kind, Primitive, Scene}
+use vulkan.error.VulkanError
+
+pub(pkg) struct Batch {
+  pub(pkg) shader: Int,
+  pub(pkg) texture: Int,
+  pub(pkg) clip: Clip,
+  pub(pkg) first: Int,
+  pub(pkg) count: Int,
+}
+
+pub(pkg) struct Task {
+  pub(pkg) bounds: Clip,
+  pub(pkg) batches: List[Batch],
+}
+
+pub(pkg) struct Row {
+  pub(pkg) p: Primitive,
+  pub(pkg) mode: f32,
+  pub(pkg) target: Int,
+  pub(pkg) inherited: Int,
+}
+
+pub(pkg) struct Plan {
+  pub(pkg) tasks: List[Task],
+  pub(pkg) order: List[Int],
+  pub(pkg) rows: List[Row],
+  pub(pkg) fallbacks: Int,
+  pub(pkg) bytes: Int,
+  pub(pkg) draws: Int,
+}
+
+struct Scope {
+  target: Int,
+  clip: Clip,
+  opacity: f32,
+  inherited: Int,
+  layer: Primitive,
+}
+
+fn intersect(a: Clip, b: Clip) -> Clip {
+  let x = a.x.max(b.x)
+  let y = a.y.max(b.y)
+  return Clip {
+    x: x,
+    y: y,
+    w: ((a.x + a.w).min(b.x + b.w) - x).max(0),
+    h: ((a.y + a.h).min(b.y + b.h) - y).max(0)
+  }
+}
+
+fn bounds(r: Rect, pad: Int, screen: Clip) -> Clip {
+  let x = (f64.from(r.x).floor() - pad.to_f64()).clamp(0.0, screen.w.to_f64()).try_to_int().unwrap_or(0)
+  let y = (f64.from(r.y).floor() - pad.to_f64()).clamp(0.0, screen.h.to_f64()).try_to_int().unwrap_or(0)
+  let right = (f64.from(r.x + r.w).ceil() + pad.to_f64()).clamp(x.to_f64(), screen.w.to_f64()).try_to_int().unwrap_or(x)
+  let bottom = (f64.from(r.y + r.h).ceil() + pad.to_f64()).clamp(y.to_f64(), screen.h.to_f64()).try_to_int().unwrap_or(y)
+  return Clip { x: x, y: y, w: right - x, h: bottom - y }
+}
+
+fn rect(c: Clip) -> Rect {
+  return Rect.new(c.x.to_f64().to_f32(), c.y.to_f64().to_f32(), c.w.to_f64().to_f32(), c.h.to_f64().to_f32())
+}
+
+fn finite(r: Rect) -> Bool {
+  return r.x.is_finite() && r.y.is_finite() && (r.x + r.w).is_finite() && (r.y + r.h).is_finite()
+}
+
+fn valid(c: Color) -> Bool {
+  return c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a >= 0.0f32 && c.a <= 1.0f32
+}
+
+fn validate(p: Primitive, screen: Clip, images: Int, programs: List[Int]) -> Result[Unit, VulkanError] {
+  let c = p.clip
+  if c.x<0 || c.y<0 || c.w<0 || c.h<0 || c.x>screen.w - c.w || c.y>screen.h - c.h {
+    return Err(VulkanError.Missing("UI clip outside the framebuffer"))
+  }
+  if !finite(p.rect) || !finite(p.uv) || ((p.rect.w<=0.0f32 || p.rect.h<=0.0f32) && p.kind!=Kind.BeginLayer) ||
+    !valid(p.color) || !valid(p.bottom) || !valid(p.border) || !(p.opacity>=0.0f32 && p.opacity<=1.0f32) ||
+    !(p.blur>=0.0f32 && p.blur<=32.0f32) || !p.radius.is_finite() || p.radius<0.0f32 ||
+    !p.stroke.is_finite() || p.stroke<0.0f32 {
+      return Err(VulkanError.Missing("Invalid UI geometry, color, opacity or blur"))
+    }
+  if p.texture < 0 || p.texture >= images {
+    return Err(VulkanError.Missing("Unknown UI texture {p.texture}"))
+  }
+  if p.kind == Kind.Material && (p.material<1 || p.material>=programs.len()) {
+    return Err(VulkanError.Missing("Unknown UI material {p.material}"))
+  }
+  if p.params.len() > 16 {
+    return Err(VulkanError.Missing("UI material v1 has four vec4 parameter slots"))
+  }
+  for value in p.params {
+    if !value.is_finite() {
+      return Err(VulkanError.Missing("Non-finite UI material parameter"))
+    }
+  }
+  if p.masks.len() > 4 {
+    return Err(VulkanError.Missing("UI supports four nested rounded masks"))
+  }
+  for m in p.masks {
+    if !finite(m.rect) || m.rect.w<=0.0f32 || m.rect.h<=0.0f32 || !m.radius.is_finite() || m.radius<0.0f32 {
+      return Err(VulkanError.Missing("Invalid UI mask"))
+    }
+  }
+  return Ok(Unit)
+}
+
+impl Plan {
+  fn add(mut self, scope: Scope, primitive: Primitive, mode: f32, shader: Int, texture: Int) -> Unit {
+    let target = scope.target
+    let b = self.tasks[target].bounds
+    let c = intersect(scope.clip, primitive.clip)
+    if c.w == 0 || c.h == 0 || scope.opacity == 0.0f32 || primitive.opacity == 0.0f32 {
+      return
+    }
+    // The host can sleep when a clock-dependent material is entirely
+    // outside the effective scissor, even when the scissor itself is nonempty.
+    let r = primitive.rect
+    let pad = if primitive.kind == Kind.Shadow {
+      3.0f32 * primitive.blur
+    } else {
+      0.0f32
+    }
+    if f64.from(r.x - pad)>=(c.x + c.w).to_f64() || f64.from(r.y - pad)>=(c.y + c.h).to_f64() ||
+      f64.from(r.x + r.w + pad)<=c.x.to_f64() || f64.from(r.y + r.h + pad)<=c.y.to_f64() {
+        return
+      }
+    var p = primitive
+    p.opacity *= scope.opacity
+    let clip = Clip { x: c.x - b.x, y: c.y - b.y, w: c.w, h: c.h }
+    let first = self.rows.len()
+    self.rows.push(Row { p: p, mode: mode, target: target, inherited: scope.inherited })
+    let n = self.tasks[target].batches.len()
+    if n>0 {
+      let last = self.tasks[target].batches[n - 1]
+      if last.first + last.count==first && last.shader==shader && last.texture==texture && last.clip==clip {
+        self.tasks[target].batches[n - 1].count += 1
+        return
+      }
+    }
+    self.tasks[target].batches.push(Batch { shader: shader, texture: texture, clip: clip, first: first, count: 1 })
+    self.draws += 1
+  }
+
+  fn begin(mut self, parent: Scope, p: Primitive, budget: Int) -> Scope {
+    let clip = intersect(p.clip, parent.clip)
+    let screen = self.tasks[0].bounds
+    let area = intersect(bounds(p.rect, 0, screen), clip)
+    let pad = (3.0 * f64.from(p.blur)).ceil().try_to_int().unwrap_or(0)
+    let extent = intersect(bounds(p.rect, pad, screen), clip)
+    let bytes = extent.w * extent.h * (if pad>0 {
+      8
+    } else {
+      4
+    })
+    let visible = p.rect.w>0.0f32 && p.rect.h>0.0f32 && area.w>0 && area.h>0 && p.opacity * parent.opacity>0.0f32
+    if !visible || self.bytes + bytes > budget {
+      if visible {
+        self.fallbacks += 1
+      }
+      return Scope {
+        target: parent.target,
+        clip: area,
+        opacity: if visible {
+          p.opacity * parent.opacity
+        } else {
+          0.0f32
+        },
+        inherited: parent.inherited,
+        layer: p
+      }
+    }
+    self.bytes += bytes
+    let index = self.tasks.len()
+    self.tasks.push(Task { bounds: extent, batches: [] })
+    return Scope { target: index, clip: area, opacity: 1.0f32, inherited: p.masks.len(), layer: p }
+  }
+
+  fn finish(mut self, parent: Scope, child: Scope) -> Unit {
+    if parent.target == child.target {
+      return
+    }
+    let area = self.tasks[child.target].bounds
+    self.order.push(child.target)
+    var composite = child.layer
+    let backdrop = composite.kind==Kind.Backdrop
+    let extent = rect(area)
+    if backdrop {
+      let r = composite.rect
+      composite.uv = Rect.new((r.x - extent.x) / extent.w, (r.y - extent.y) / extent.h, r.w / extent.w, r.h / extent.h)
+    } else {
+      composite.rect = extent
+      composite.uv = Rect.full_uv()
+    }
+    if composite.blur > 0.0f32 {
+      let horizontal = self.tasks.len()
+      self.tasks.push(Task { bounds: area, batches: [] })
+      let scope = Scope { target: horizontal, clip: area, opacity: 1.0f32, inherited: 0, layer: composite }
+      var blur = Primitive.new(extent, composite.color)
+      blur.blur = composite.blur
+      blur.clip = area
+      self.add(scope, blur, 5.0f32, 0, -child.target)
+      self.order.push(horizontal)
+      self.add(
+        parent,
+        composite,
+        if backdrop {
+          8.0f32
+        } else {
+          6.0f32
+        },
+        0,
+        -horizontal
+      )
+    } else {
+      self.add(
+        parent,
+        composite,
+        if backdrop {
+          9.0f32
+        } else {
+          4.0f32
+        },
+        0,
+        -child.target
+      )
+    }
+  }
+}
+
+pub(pkg) fn plan(scene: Scene, images: Int, programs: List[Int], budget: Int, capacity: Int, backdrop: Bool) -> Result[Plan, VulkanError] {
+  if !scene.balanced() {
+    return Err(VulkanError.Missing("Unbalanced UI clips or layers"))
+  }
+  let screen = Clip { x: 0, y: 0, w: scene.width, h: scene.height }
+  let dummy = Primitive.new(Rect.full_uv(), Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+  var scopes = [Scope { target: 0, clip: screen, opacity: 1.0f32, inherited: 0, layer: dummy }]
+  var result = Plan {
+    tasks: [Task { bounds: screen, batches: [] }],
+    order: [],
+    rows: [],
+    fallbacks: 0,
+    bytes: 0,
+    draws: 0
+  }
+  for p in scene.items {
+    validate(p, screen, images, programs)?
+    let scope = scopes[scopes.len() - 1]
+    match p.kind {
+      BeginLayer => scopes.push(result.begin(scope, p, budget))
+      EndLayer => {
+        if scopes.len()<2 {
+          return Err(VulkanError.Missing("Unmatched end of UI layer"))
+        }
+        scopes.truncate(scopes.len() - 1)
+        result.finish(scopes[scopes.len() - 1], scope)
+      }
+      Box => result.add(scope, p, 0.0f32, 0, 0)
+      Image => result.add(scope, p, 1.0f32, 0, p.texture)
+      Glyph => result.add(scope, p, 2.0f32, 0, p.texture)
+      Shadow => result.add(scope, p, 3.0f32, 0, 0)
+      Material => result.add(scope, p, 7.0f32, programs[p.material], p.texture)
+      Backdrop => {
+        var layer = result.begin(
+          scope,
+          p,
+          if backdrop || p.texture>0 {
+            budget
+          } else {
+            0
+          }
+        )
+        if layer.target == scope.target {
+          var solid = p
+          solid.bottom = p.color
+          result.add(scope, solid, 0.0f32, 0, 0)
+        } else {
+          var image = p
+          image.color = Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+          image.opacity = 1.0f32
+          let extent = result.tasks[layer.target].bounds
+          layer.clip = extent
+          image.rect = rect(extent)
+          image.clip = extent
+          image.radius = 0.0f32
+          let r = image.rect
+          let sw = screen.w.to_f64().to_f32()
+          let sh = screen.h.to_f64().to_f32()
+          image.uv = Rect.new(r.x / sw, r.y / sh, r.w / sw, r.h / sh)
+          result.add(
+            layer,
+            image,
+            1.0f32,
+            0,
+            if p.texture>0 {
+              p.texture
+            } else {
+              images
+            }
+          )
+          result.finish(scope, layer)
+        }
+      }
+    }
+    if result.rows.len()>capacity || result.tasks.len()>capacity + 1 {
+      return Err(VulkanError.Missing("UI instance or layer capacity exceeded"))
+    }
+  }
+  if scopes.len()!=1 {
+    return Err(VulkanError.Missing("Unmatched start of UI layer"))
+  }
+  return Ok(result)
+}

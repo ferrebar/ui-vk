@@ -1,0 +1,10 @@
+[package]
+name = "ui_vk"
+version = "0.1.0"
+ferron = ">=0.11.0-alpha.5"
+license = "MIT"
+
+[dependencies]
+draw = { path = "../draw" }
+ui = { path = "../ui" }
+vulkan = { path = "../../libs/vulkan" }

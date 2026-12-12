@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+glslc --target-env=vulkan1.0 ui.vert -o ui.vert.spv
+spirv-val --target-env vulkan1.0 ui.vert.spv
+for name in default meter; do
+    { cat ui.frag "$name.glsl"; echo '}'; } | glslc --target-env=vulkan1.0 -fshader-stage=frag - -o "$name.frag.spv"
+    spirv-val --target-env vulkan1.0 "$name.frag.spv"
+done

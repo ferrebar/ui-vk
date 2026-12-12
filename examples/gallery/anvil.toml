@@ -1,0 +1,14 @@
+[package]
+name = "gallery"
+version = "0.1.0"
+ferron = ">=0.11.0-alpha.5"
+license = "MIT"
+
+[dependencies]
+ui_vk = { path = "../.." }
+ui = { path = "../../../ui" }
+ui_text = { path = "../../../ui_text" }
+draw = { path = "../../../draw" }
+vkx = { path = "../../../vkx" }
+vulkan = { path = "../../../../libs/vulkan" }
+glfw = { path = "../../../../libs/glfw" }

@@ -1,0 +1,496 @@
+// Vulkan UI painter. The caller owns frame scheduling and submissions.
+pub use pkg.material.{Material, MaterialSpec}
+use std.bytes.Bytes
+use std.image.{Pixel, Rgba}
+use pkg.gpu.{Imported, Layer, Stream, Upload, Program, program}
+use pkg.plan.{Plan, Task, plan as compose}
+use ui.scene.Scene
+use vulkan.util.Id
+use vulkan.command.{ClearValue, CommandBuffer}
+use vulkan.descriptor.{DescriptorBinding, DescriptorSetLayout}
+use vulkan.device.Device
+use vulkan.error.VulkanError
+use vulkan.image.{ImageView, Sampler}
+use vulkan.pipeline.{Attachment, PipelineLayout, RenderPass}
+use vulkan.sys.vulkan_core.{VK_SHADER_STAGE_FRAGMENT_BIT, VkDescriptorType, VkFormat, VkImageLayout}
+
+#[embed("../shaders/default.frag.spv")]
+const BUILTIN: Bytes
+#[embed("../shaders/meter.frag.spv")]
+const METER: Bytes
+
+type Page = | Pixels(data: Rgba, revision: Int) | External(binding: Int)
+
+// A slot snapshots the binding table independently of the current page
+// registry. Upload indices are nonnegative. External descriptors use -1-i.
+
+struct Slot {
+  stream: Stream,
+  images: List[Upload],
+  mapping: List[Int],
+  imported: List[Imported],
+  layers: List[Layer],
+  programs: List[Int],
+  serial: Int,
+  layer_bytes: Int,
+}
+
+/// Points into a single painter slot until the host reuses that slot.
+/// Statistics include draws and uploads recorded before the host pass.
+pub struct Prepared {
+  owner: String,
+  command: String,
+  slot: Int,
+  serial: Int,
+  task: Task,
+  /// A visible custom material reads the host clock.
+  pub animated: Bool,
+  pub draws: Int,
+  pub instances: Int,
+  pub uploaded_bytes: Int,
+  pub image_uploads: Int,
+  pub layer_bytes: Int,
+  pub layer_passes: Int,
+  pub fallbacks: Int,
+}
+
+pub struct Painter {
+  slots: List[Slot],
+  external: List[Imported],
+  pipelines: List[Program],
+  layout: PipelineLayout,
+  bindings: DescriptorSetLayout,
+  sampler: Sampler,
+  offscreen: RenderPass,
+  host: Id[RenderPass],
+  format: VkFormat,
+  pages: List[Page],
+  revision: Int,
+  programs: List[Int],
+  clocks: List[Bool],
+  capacity: Int,
+  budget: Int,
+  max_dimension: Int,
+  serial: Int,
+}
+
+fn page(data: Rgba, revision: Int, limit: Int) -> Result[Page, VulkanError] {
+  if data.width<=0 || data.height<=0 || data.width>limit || data.height>limit || data.width * data.height * 4!=data.pixels.len() {
+    return Err(VulkanError.Missing("UI textures require packed nonempty straight RGBA8 data"))
+  }
+  return Ok(Pixels(data, revision))
+}
+
+fn matches(layers: List[Layer], schedule: Plan) -> Bool {
+  if layers.len() + 1!=schedule.tasks.len() {
+    return false
+  }
+  for i in 0..layers.len() {
+    let area = schedule.tasks[i + 1].bounds
+    if area.w!=layers[i].width || area.h!=layers[i].height {
+      return false
+    }
+  }
+  return true
+}
+
+impl Painter {
+  /// One sRGB color attachment, optional depth, subpass zero, one sample.
+  /// Keep the host pass alive through the last install. Reserve capacity
+  /// for all instances including the composites and blur passes.
+  pub fn new(
+    device: Device,
+    pass: RenderPass,
+    format: VkFormat,
+    slots: Int,
+    capacity: Int,
+    images: List[Rgba]
+  ) -> Result[Painter, VulkanError] {
+    match format {
+      R8G8B8A8Srgb => {
+      }
+      B8G8R8A8Srgb => {
+      }
+      _ => return Err(VulkanError.FormatNotSupported)
+    }
+    if slots<1 || slots>64 || capacity<1 || capacity>1048576 {
+      return Err(VulkanError.Missing("UI painter requires 1..64 slots and 1..1048576 instances"))
+    }
+    let max_dimension = device.physical_device().properties().max_image_dimension_2d.min(16384)
+    var pages = [page(Rgba.new(1, 1, Pixel.rgb(255u8, 255u8, 255u8)), 1, max_dimension)?]
+    for image in images {
+      pages.push(page(image, pages.len() + 1, max_dimension)?)
+    }
+    let bindings = DescriptorSetLayout.new(
+      device,
+      [
+        DescriptorBinding {
+          binding: 0,
+          kind: VkDescriptorType.CombinedImageSampler,
+          count: 1,
+          stages: VK_SHADER_STAGE_FRAGMENT_BIT
+        },
+      ]
+    )?
+    let layout = PipelineLayout.new(device, [bindings.id()], [])?
+    let sampler = Sampler.linear(device)?
+    let offscreen = RenderPass.new(device, [Attachment.color(format, VkImageLayout.ShaderReadOnlyOptimal)])?
+    var pipelines: List[Program] = []
+    pipelines.push(program(device, pass.id(), offscreen, layout, BUILTIN)?)
+    pipelines.push(program(device, pass.id(), offscreen, layout, METER)?)
+    var buffers: List[Slot] = []
+    for _ in 0..slots {
+      buffers.push(
+        Slot {
+          stream: Stream.new(device, capacity)?,
+          images: [],
+          mapping: [],
+          imported: [],
+          layers: [],
+          programs: [],
+          serial: 0,
+          layer_bytes: 0
+        }
+      )
+    }
+    return Ok(
+      Painter {
+        slots: move buffers,
+        external: [],
+        revision: pages.len(),
+        pipelines: move pipelines,
+        layout: move layout,
+        bindings: move bindings,
+        sampler: move sampler,
+        offscreen: move offscreen,
+        host: pass.id(),
+        format: format,
+        pages: pages,
+        programs: [0, 1],
+        clocks: [false, false],
+        capacity: capacity,
+        budget: 33554432,
+        max_dimension: max_dimension,
+        serial: 0
+      }
+    )
+  }
+
+  /// Register the next 1-based material or replace an existing revision.
+  /// Previously prepared slots pin their pipelines through slot reuse.
+  pub fn install(mut self, device: Device, id: Int, material: Material) -> Result[Unit, VulkanError] {
+    if id<1 || id>self.programs.len() {
+      return Err(VulkanError.Missing("UI material IDs must be consecutive, starting at one"))
+    }
+    let next = program(device, self.host, self.offscreen, self.layout, material.code)?
+    var selected = self.pipelines.len()
+    for i in 1..self.pipelines.len() {
+      if self.programs.contains(i) {
+        continue
+      }
+      var pinned = false
+      for slot in self.slots {
+        if slot.programs.contains(i) {
+          pinned = true
+        }
+      }
+      if !pinned {
+        selected = i
+        break
+      }
+    }
+    if selected == self.pipelines.len() {
+      self.pipelines.push(move next)
+    } else {
+      let _old = self.pipelines.remove(selected)
+      self.pipelines.insert(selected, move next)
+    }
+    if id==self.programs.len() {
+      self.programs.push(selected)
+      self.clocks.push(material.clock)
+    } else {
+      self.programs[id] = selected
+      self.clocks[id] = material.clock
+    }
+    return Ok(Unit)
+  }
+
+  /// Replace or append a 1-based sRGB image. Changes become visible on
+  /// subsequent prepares, independently in each idle slot.
+  pub fn set_image(mut self, id: Int, image: Rgba) -> Result[Unit, VulkanError] {
+    if id<=0 || id>self.pages.len() {
+      return Err(VulkanError.Missing("UI image IDs must be consecutive, starting at one"))
+    }
+    let next = page(image, self.revision + 1, self.max_dimension)?
+    self.revision += 1
+    self.publish(id, next)
+    return Ok(Unit)
+  }
+
+  fn publish(mut self, id: Int, value: Page) -> Unit {
+    if id==self.pages.len() {
+      self.pages.push(value)
+    } else {
+      self.pages[id] = value
+    }
+  }
+
+  fn in_use(self, index: Int) -> Bool {
+    for item in self.pages {
+      match item {
+        External(binding) if binding==index => return true
+        _ => {
+        }
+      }
+    }
+    for slot in self.slots {
+      if slot.mapping.contains(-1 - index) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// Publish a host-owned, linearly sampleable 2D image at the same IDs as
+  /// set_image. The host transitions it to ShaderReadOnlyOptimal and keeps
+  /// the view, image and memory alive through replacement AND slot completion.
+  pub fn import_image(mut self, device: Device, id: Int, view: ImageView) -> Result[Unit, VulkanError] {
+    if id<1 || id>self.pages.len() {
+      return Err(VulkanError.Missing("UI image IDs must be consecutive, starting at one"))
+    }
+    let next = Imported.new(device, self.bindings, self.sampler, view)?
+    var selected = self.external.len()
+    for i in 0..self.external.len() {
+      if !self.in_use(i) {
+        selected = i
+        break
+      }
+    }
+    if selected==self.external.len() {
+      self.external.push(move next)
+    } else {
+      let _old = self.external.remove(selected)
+      self.external.insert(selected, move next)
+    }
+    self.publish(id, External(selected))
+    return Ok(Unit)
+  }
+
+  /// Limit resident offscreen color allocations per slot (default 32 MiB).
+  /// Applies when each slot next becomes available.
+  pub fn set_layer_budget(mut self, bytes: Int) -> Unit {
+    self.budget = bytes.max(0)
+  }
+
+  fn refresh(mut self, device: Device, index: Int) -> Result[Unit, VulkanError] {
+    var count = 0
+    var mapping: List[Int] = []
+    for source in self.pages {
+      match source {
+        External(binding) => mapping.push(-1 - binding)
+        Pixels(data, revision) => {
+          let append = count==self.slots[index].images.len()
+          if append || self.slots[index].images[count].revision != revision {
+            let upload = Upload.new(device, self.bindings, self.sampler, data, revision)?
+            if append {
+              self.slots[index].images.push(move upload)
+            } else {
+              let _old = self.slots[index].images.remove(count)
+              self.slots[index].images.insert(count, move upload)
+            }
+          }
+          mapping.push(count)
+          count += 1
+        }
+      }
+    }
+    self.slots[index].images.truncate(count)
+    self.slots[index].mapping = mapping
+    return Ok(Unit)
+  }
+
+  fn reserve(mut self, device: Device, index: Int, schedule: Plan) -> Result[Bool, VulkanError] {
+    if self.slots[index].layer_bytes<=self.budget && matches(self.slots[index].layers, schedule) {
+      return Ok(true)
+    }
+    self.slots[index].layers.clear()
+    self.slots[index].layer_bytes = 0
+    for i in 1..schedule.tasks.len() {
+      let area = schedule.tasks[i].bounds
+      let layer = match Layer.new(device, self.bindings, self.sampler, self.format, self.offscreen, area.w, area.h) {
+        Ok(target) => move target
+        Err(VulkanError.OutOfDeviceMemory) | Err(VulkanError.TooManyObjects) => {
+          self.slots[index].layers.clear()
+          self.slots[index].layer_bytes = 0
+          return Ok(false)
+        }
+        Err(error) => return Err(error)
+      }
+      if layer.bytes > self.budget - self.slots[index].layer_bytes {
+        self.slots[index].layers.clear()
+        self.slots[index].layer_bytes = 0
+        return Ok(false)
+      }
+      self.slots[index].layer_bytes += layer.bytes
+      self.slots[index].layers.push(move layer)
+    }
+    return Ok(true)
+  }
+
+  /// Record outside a pass, after the host has waited for this slot.
+  /// Do not reuse the slot until completion or discard of this recording.
+  pub fn prepare(
+    mut self,
+    device: Device,
+    cmd: CommandBuffer,
+    slot: Int,
+    scene: Scene,
+    width: Int,
+    height: Int,
+    seconds: f32
+  ) -> Result[Prepared, VulkanError] {
+    return self.prepare_impl(device, cmd, slot, scene, width, height, seconds, [])
+  }
+
+  /// As prepare, with a host-owned, full-viewport straight-alpha copy
+  /// transitioned to ShaderReadOnlyOptimal and kept live until completion.
+  pub fn prepare_with_backdrop(
+    mut self,
+    device: Device,
+    cmd: CommandBuffer,
+    slot: Int,
+    scene: Scene,
+    width: Int,
+    height: Int,
+    seconds: f32,
+    backdrop: ImageView
+  ) -> Result[Prepared, VulkanError] {
+    let image = Imported.new(device, self.bindings, self.sampler, backdrop)?
+    return self.prepare_impl(device, cmd, slot, scene, width, height, seconds, [move image])
+  }
+
+  fn prepare_impl(
+    mut self,
+    device: Device,
+    cmd: CommandBuffer,
+    slot: Int,
+    scene: Scene,
+    width: Int,
+    height: Int,
+    seconds: f32,
+    imported: take List[Imported]
+  ) -> Result[Prepared, VulkanError] {
+    if slot<0 || slot>=self.slots.len() || width<=0 || height<=0 || width>self.max_dimension || height>self.max_dimension || scene.width!=width || scene.height!=height || !seconds.is_finite() {
+      return Err(VulkanError.Missing("UI slot, time or viewport extent mismatch"))
+    }
+    let backdrop = !imported.is_empty()
+    var schedule = compose(scene, self.pages.len(), self.programs, self.budget, self.capacity, backdrop)?
+    self.serial += 1
+    self.slots[slot].serial = self.serial
+    self.slots[slot].programs = self.programs
+    self.slots[slot].imported.clear()
+    for item in move imported {
+      self.slots[slot].imported.push(move item)
+    }
+    self.refresh(device, slot)?
+    if !self.reserve(device, slot, schedule)? {
+      // Account for driver-specific memory alignment before recording.
+      schedule = compose(scene, self.pages.len(), self.programs, 0, self.capacity, backdrop)?
+    }
+    let (instance_bytes, animated) = self.slots[slot].stream.fill(schedule, seconds, self.clocks)
+    var bytes = instance_bytes
+    var uploads = 0
+    for upload in self.slots[slot].images {
+      let size = upload.record(cmd)
+      if size>0 {
+        uploads += 1
+      }
+      bytes += size
+    }
+    let clear = ClearValue.Color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for index in schedule.order {
+      cmd.begin_render_pass(self.offscreen, self.slots[slot].layers[index - 1].framebuffer, [clear])
+      self.draw(cmd, slot, schedule.tasks[index], true)
+      cmd.end_render_pass()
+    }
+    return Ok(
+      Prepared {
+        owner: self.layout.id().to_string(),
+        command: cmd.id().to_string(),
+        slot: slot,
+        serial: self.serial,
+        task: schedule.tasks[0],
+        animated: animated,
+        draws: schedule.draws,
+        instances: schedule.rows.len(),
+        uploaded_bytes: bytes,
+        image_uploads: uploads,
+        layer_bytes: self.slots[slot].layer_bytes,
+        layer_passes: schedule.order.len(),
+        fallbacks: schedule.fallbacks
+      }
+    )
+  }
+
+  fn check(self, prepared: Prepared) -> Result[Unit, VulkanError] {
+    if prepared.owner!=self.layout.id().to_string() || prepared.slot>=self.slots.len() || prepared.serial!=self.slots[prepared.slot].serial {
+      return Err(VulkanError.Missing("Expired or foreign UI recording"))
+    }
+    return Ok(Unit)
+  }
+
+  /// Record last inside the host pass, using the command buffer passed to
+  /// prepare. Returns draws issued here, excluding earlier isolated passes.
+  pub fn record(self, cmd: CommandBuffer, prepared: Prepared) -> Result[Int, VulkanError] {
+    self.check(prepared)?
+    if prepared.command!=cmd.id().to_string() {
+      return Err(VulkanError.Missing("Different UI command buffer"))
+    }
+    self.draw(cmd, prepared.slot, prepared.task, false)
+    return Ok(prepared.task.batches.len())
+  }
+
+  /// Optional acknowledgement after a successful submission. Without it,
+  /// uploads are repeated when the slot returns, including after an abort.
+  pub fn submitted(mut self, prepared: Prepared) -> Result[Unit, VulkanError] {
+    self.check(prepared)?
+    for i in 0..self.slots[prepared.slot].images.len() {
+      self.slots[prepared.slot].images[i].ready = true
+    }
+    return Ok(Unit)
+  }
+
+  fn draw(self, cmd: CommandBuffer, index: Int, task: Task, offscreen: Bool) -> Unit {
+    if task.batches.is_empty() {
+      return
+    }
+    cmd.bind_vertex_buffer(0, self.slots[index].stream.buffer, 0)
+    cmd.set_viewport(0.0f32, 0.0f32, task.bounds.w.to_f64().to_f32(), task.bounds.h.to_f64().to_f32())
+    var bound = -1
+    for batch in task.batches {
+      if bound!=batch.shader {
+        if offscreen {
+          cmd.bind_pipeline(self.pipelines[batch.shader].layer)
+        } else {
+          cmd.bind_pipeline(self.pipelines[batch.shader].host)
+        }
+        bound = batch.shader
+      }
+      let clip = batch.clip
+      cmd.set_scissor(clip.x, clip.y, clip.w, clip.h)
+      if batch.texture==self.slots[index].mapping.len() {
+        cmd.bind_descriptor_set(self.layout, 0, self.slots[index].imported[0].descriptor)
+      } else if batch.texture<0 {
+        cmd.bind_descriptor_set(self.layout, 0, self.slots[index].layers[-batch.texture - 1].texture.binding.descriptor)
+      } else {
+        let binding = self.slots[index].mapping[batch.texture]
+        if binding<0 {
+          cmd.bind_descriptor_set(self.layout, 0, self.external[-1 - binding].descriptor)
+        } else {
+          cmd.bind_descriptor_set(self.layout, 0, self.slots[index].images[binding].texture.binding.descriptor)
+        }
+      }
+      cmd.draw(6, batch.count, 0, batch.first)
+    }
+  }
+}

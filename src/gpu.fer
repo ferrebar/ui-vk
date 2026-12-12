@@ -1,0 +1,297 @@
+// Immutable descriptor bindings and per-slot storage. No queue operations.
+use std.bytes.Bytes
+use std.image.Rgba
+use draw.{Color, Rect}
+use pkg.plan.Plan
+use vulkan.command.CommandBuffer
+use vulkan.util.Id
+use vulkan.descriptor.{DescriptorPool, DescriptorSet, DescriptorSetLayout, PoolSize}
+use vulkan.device.Device
+use vulkan.error.VulkanError
+use vulkan.image.{Image, ImageView, Sampler}
+use vulkan.memory.{Buffer, DeviceMemory, Mapped}
+use vulkan.pipeline.{
+  Framebuffer,
+  GraphicsPipelineInfo,
+  Pipeline,
+  PipelineLayout,
+  RenderPass,
+  ShaderModule,
+  VertexAttribute,
+  VertexBinding
+}
+use vulkan.sys.vulkan_core.{
+  VK_ACCESS_SHADER_READ_BIT,
+  VK_ACCESS_TRANSFER_WRITE_BIT,
+  VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+  VK_IMAGE_ASPECT_COLOR_BIT,
+  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+  VK_IMAGE_USAGE_SAMPLED_BIT,
+  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+  VK_PIPELINE_STAGE_TRANSFER_BIT,
+  VkDescriptorType,
+  VkFormat,
+  VkImageLayout
+}
+
+#[embed("../shaders/ui.vert.spv")]
+const VERTEX: Bytes
+const STRIDE: Int = 256
+
+// A host pass can include a depth attachment. Isolated passes are always
+// color-only. Both variants must succeed before a revision can be published.
+pub(pkg) struct Program {
+  pub(pkg) host: Pipeline,
+  pub(pkg) layer: Pipeline,
+}
+
+pub(pkg) fn program(device: Device, pass: Id[RenderPass], offscreen: RenderPass, layout: PipelineLayout, code: Bytes) -> Result[Program, VulkanError] {
+  let vertex = ShaderModule.new(device, VERTEX)?
+  let fragment = ShaderModule.new(device, code)?
+  var info = GraphicsPipelineInfo.new(vertex.id(), fragment.id(), layout.id(), pass)
+  info.blend = true
+  info.premultiplied = true
+  info.bindings = [VertexBinding { binding: 0, stride: STRIDE, per_instance: true }]
+  for i in 0..16 {
+    info.attributes.push(
+      VertexAttribute { location: i, binding: 0, format: VkFormat.R32G32B32A32Sfloat, offset: i * 16 }
+    )
+  }
+  let host = Pipeline.new(device, info)?
+  info.render_pass = offscreen.id()
+  let layer = Pipeline.new(device, info)?
+  return Ok(Program { host: move host, layer: move layer })
+}
+
+pub(pkg) struct Imported {
+  pub(pkg) descriptor: DescriptorSet,
+  pool: DescriptorPool,
+}
+
+impl Imported {
+  pub(pkg) fn new(device: Device, bindings: DescriptorSetLayout, sampler: Sampler, view: ImageView) -> Result[Imported, VulkanError] {
+    let size = PoolSize { kind: VkDescriptorType.CombinedImageSampler, count: 1 }
+    let pool = DescriptorPool.new(device, 1, [size])?
+    let descriptor = pool.allocate(bindings.id())?
+    descriptor.write_image(0, view, sampler, VkImageLayout.ShaderReadOnlyOptimal)
+    return Ok(Imported { descriptor: descriptor, pool: move pool })
+  }
+}
+
+pub(pkg) struct Texture {
+  pub(pkg) binding: Imported,
+  pub(pkg) view: ImageView,
+  image: Image,
+  memory: DeviceMemory,
+}
+
+fn texture(
+  device: Device,
+  bindings: DescriptorSetLayout,
+  sampler: Sampler,
+  format: VkFormat,
+  width: Int,
+  height: Int,
+  usage: u32
+) -> Result[Texture, VulkanError] {
+  let image = Image.new(device, format, width, height, VK_IMAGE_USAGE_SAMPLED_BIT | usage)?
+  let memory = DeviceMemory.for_image(device, image, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+  let view = ImageView.new(device, image.id(), format, VK_IMAGE_ASPECT_COLOR_BIT)?
+  let binding = Imported.new(device, bindings, sampler, view)?
+  return Ok(
+    Texture {
+      binding: move binding,
+      view: move view,
+      image: move image,
+      memory: move memory
+    }
+  )
+}
+
+pub(pkg) struct Layer {
+  pub(pkg) framebuffer: Framebuffer,
+  pub(pkg) texture: Texture,
+  pub(pkg) width: Int,
+  pub(pkg) height: Int,
+  pub(pkg) bytes: Int,
+}
+
+impl Layer {
+  pub(pkg) fn new(
+    device: Device,
+    bindings: DescriptorSetLayout,
+    sampler: Sampler,
+    format: VkFormat,
+    pass: RenderPass,
+    width: Int,
+    height: Int
+  ) -> Result[Layer, VulkanError] {
+    let target = texture(device, bindings, sampler, format, width, height, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)?
+    let framebuffer = Framebuffer.new(device, pass, [target.view.id()], width, height)?
+    let bytes = target.memory.size()
+    return Ok(
+      Layer {
+        framebuffer: move framebuffer,
+        texture: move target,
+        width: width,
+        height: height,
+        bytes: bytes
+      }
+    )
+  }
+}
+
+pub(pkg) struct Upload {
+  pub(pkg) texture: Texture,
+  staging: Buffer,
+  host: DeviceMemory,
+  width: Int,
+  height: Int,
+  pub(pkg) revision: Int,
+  pub(pkg) ready: Bool,
+}
+
+impl Upload {
+  pub(pkg) fn new(device: Device, bindings: DescriptorSetLayout, sampler: Sampler, data: Rgba, revision: Int) -> Result[Upload, VulkanError] {
+    let target = texture(
+      device,
+      bindings,
+      sampler,
+      VkFormat.R8G8B8A8Srgb,
+      data.width,
+      data.height,
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    )?
+    let staging = Buffer.new(device, data.pixels.len(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT)?
+    let host = DeviceMemory.for_buffer(device, staging, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)?
+    host.map()?.copy_from(0, data.pixels)
+    host.unmap()
+    return Ok(
+      Upload {
+        texture: move target,
+        staging: move staging,
+        host: move host,
+        width: data.width,
+        height: data.height,
+        revision: revision,
+        ready: false
+      }
+    )
+  }
+
+  pub(pkg) fn record(self, cmd: CommandBuffer) -> Int {
+    if self.ready {
+      return 0
+    }
+    let image = self.texture.image.id()
+    cmd.image_barrier(
+      image,
+      VK_IMAGE_ASPECT_COLOR_BIT,
+      VkImageLayout.Undefined,
+      VkImageLayout.TransferDstOptimal,
+      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+      0u32,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT
+    )
+    cmd.copy_buffer_to_image(self.staging, image, 0, 0, 0, 0, self.width, self.height)
+    cmd.image_barrier(
+      image,
+      VK_IMAGE_ASPECT_COLOR_BIT,
+      VkImageLayout.TransferDstOptimal,
+      VkImageLayout.ShaderReadOnlyOptimal,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      VK_ACCESS_SHADER_READ_BIT
+    )
+    return self.staging.size()
+  }
+}
+
+pub(pkg) struct Stream {
+  mapped: Mapped,
+  pub(pkg) buffer: Buffer,
+  memory: DeviceMemory,
+}
+
+fn write_rect(mapped: Mapped, index: Int, r: Rect, x: f32, y: f32) -> Unit {
+  mapped.write(index, r.x - x)
+  mapped.write(index + 4, r.y - y)
+  mapped.write(index + 8, r.w)
+  mapped.write(index + 12, r.h)
+}
+
+fn write_color(mapped: Mapped, index: Int, c: Color) -> Unit {
+  mapped.write(index, c.r)
+  mapped.write(index + 4, c.g)
+  mapped.write(index + 8, c.b)
+  mapped.write(index + 12, c.a)
+}
+
+impl Stream {
+  pub(pkg) fn new(device: Device, capacity: Int) -> Result[Stream, VulkanError] {
+    let buffer = Buffer.new(device, capacity * STRIDE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)?
+    let memory = DeviceMemory.for_buffer(device, buffer, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)?
+    let mapped = memory.map()?
+    return Ok(Stream { mapped: move mapped, buffer: move buffer, memory: move memory })
+  }
+
+  pub(pkg) fn fill(self, plan: Plan, seconds: f32, clocks: List[Bool]) -> Tuple[Int, Bool] {
+    var animated = false
+    for i in 0..plan.rows.len() {
+      let row = plan.rows[i]
+      let p = row.p
+      let area = plan.tasks[row.target].bounds
+      let x = area.x.to_f64().to_f32()
+      let y = area.y.to_f64().to_f32()
+      let offset = i * STRIDE
+      write_rect(self.mapped, offset, p.rect, x, y)
+      write_rect(self.mapped, offset + 16, p.uv, 0.0f32, 0.0f32)
+      write_color(self.mapped, offset + 32, p.color)
+      write_color(self.mapped, offset + 48, p.bottom)
+      write_color(self.mapped, offset + 64, p.border)
+      self.mapped.write(offset + 80, row.mode)
+      self.mapped.write(offset + 84, p.radius)
+      self.mapped.write(offset + 88, p.stroke)
+      self.mapped.write(offset + 92, p.blur)
+      self.mapped.write(offset + 96, area.w.to_f64().to_f32())
+      self.mapped.write(offset + 100, area.h.to_f64().to_f32())
+      let time = if row.mode==7.0f32 && clocks[p.material] {
+        animated = true
+        seconds
+      } else {
+        0.0f32
+      }
+      self.mapped.write(offset + 104, time)
+      self.mapped.write(offset + 108, p.opacity)
+      for j in 0..16 {
+        let value = if j<p.params.len() {
+          p.params[j]
+        } else {
+          0.0f32
+        }
+        self.mapped.write(offset + 112 + 4 * j, value)
+      }
+      for j in 0..4 {
+        let index = j + row.inherited
+        let at = offset + 176 + 16 * j
+        if index < p.masks.len() {
+          let mask = p.masks[index]
+          write_rect(self.mapped, at, mask.rect, x, y)
+          self.mapped.write(offset + 240 + j * 4, mask.radius)
+        } else {
+          write_rect(self.mapped, at, Rect.full_uv(), 0.0f32, 0.0f32)
+          self.mapped.write(offset + 240 + j * 4, 0.0f32)
+        }
+      }
+    }
+    return (plan.rows.len() * STRIDE, animated)
+  }
+}

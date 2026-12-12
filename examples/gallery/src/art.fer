@@ -1,0 +1,202 @@
+// Positions are authored on a 1200 x 792 canvas and mapped to device pixels.
+use draw.{Color, Rect}
+use ui.scene.{Font, Kind, Primitive, Scene}
+use ui_text.typeface.Typeface
+
+pub const WIDTH: Int = 1200
+pub const HEIGHT: Int = 792
+const WHITE: Color = Color.rgba(0.94f32, 0.97f32, 1.0f32, 1.0f32)
+const MUTED: Color = Color.rgba(0.39f32, 0.46f32, 0.57f32, 1.0f32)
+const GLASS: Color = Color.rgba(0.012f32, 0.018f32, 0.04f32, 0.7f32)
+const LINE: Color = Color.rgba(0.058f32, 0.074f32, 0.117f32, 1.0f32)
+const MINT: Color = Color.rgba(0.137f32, 0.91f32, 0.718f32, 1.0f32)
+
+struct Canvas {
+  scale: f64,
+  x: f64,
+  y: f64,
+}
+
+fn number(x: f64) -> Int {
+  return x.round().try_to_int().unwrap_or(0)
+}
+
+impl Canvas {
+  fn rect(self, x: Int, y: Int, w: Int, h: Int) -> Rect {
+    return Rect.new(
+      (self.x + x.to_f64() * self.scale).to_f32(),
+      (self.y + y.to_f64() * self.scale).to_f32(),
+      (w.to_f64() * self.scale).to_f32(),
+      (h.to_f64() * self.scale).to_f32()
+    )
+  }
+
+  fn box(self, scene: mut Scene, x: Int, y: Int, w: Int, h: Int, radius: Int, color: Color) -> Unit {
+    var p = Primitive.new(self.rect(x, y, w, h), color)
+    p.radius = (radius.to_f64() * self.scale).to_f32()
+    scene.add(p)
+  }
+
+  fn text(self, scene: mut Scene, font: Typeface, label: String, x: Int, y: Int, size: Int, ink: Color) -> Unit {
+    font.text(
+      mut scene,
+      label,
+      number(self.x + x.to_f64() * self.scale),
+      number(self.y + y.to_f64() * self.scale),
+      number(size.to_f64() * self.scale).clamp(1, 160),
+      ink
+    )
+  }
+}
+
+fn title(i: Int) -> String {
+  return ["Polar Night", "Ember Sea", "Violet Orbit"][i]
+}
+
+fn sky(scene: mut Scene, r: Rect, index: Int, radius: f32) -> Unit {
+  let accents = [
+    Color.rgba(0.023f32, 1.0f32, 0.74f32, 1.0f32),
+    Color.rgba(1.0f32, 0.55f32, 0.074f32, 1.0f32),
+    Color.rgba(0.91f32, 0.13f32, 0.67f32, 1.0f32),
+  ]
+  let base = [
+    Color.rgba(0.091f32, 0.137f32, 0.95f32, 1.0f32),
+    Color.rgba(1.0f32, 0.056f32, 0.135f32, 1.0f32),
+    Color.rgba(0.21f32, 0.07f32, 1.0f32, 1.0f32),
+  ][index]
+  var p = Primitive.new(r, accents[index])
+  p.kind = Kind.Material
+  p.material = 2
+  p.radius = radius
+  p.params = [index.to_f64().to_f32(), 0.0f32, 0.0f32, 0.0f32, base.r, base.g, base.b, 1.0f32]
+  scene.add(p)
+}
+
+pub fn hit(width: Int, height: Int, x: f64, y: f64) -> Int {
+  let c = canvas(width, height)
+  let u = (x - c.x) / c.scale
+  let v = (y - c.y) / c.scale
+  for i in 0..3 {
+    let left = (56 + 370 * i).to_f64()
+    if u>=left && u<left + 348.0 && v>=534.0 && v<700.0 {
+      return i
+    }
+  }
+  if u>=1040.0 && u<1144.0 && v>=398.0 && v<502.0 {
+    return 3
+  }
+  return -1
+}
+
+fn canvas(width: Int, height: Int) -> Canvas {
+  let scale = (width.to_f64() / 1200.0).min(height.to_f64() / 792.0)
+  return Canvas {
+    scale: scale,
+    x: (width.to_f64() - 1200.0 * scale) / 2.0,
+    y: (height.to_f64() - 792.0 * scale) / 2.0
+  }
+}
+
+pub fn paint(font: Typeface, width: Int, height: Int, index: Int, paused: Bool, revision: Int, failed: Bool) -> Scene {
+  var scene = Scene.new(width, height)
+  let c = canvas(width, height)
+  let unit = c.scale.to_f32()
+  let status = if failed {
+    Color.rgba(1.0f32, 0.29f32, 0.16f32, 1.0f32)
+  } else {
+    MINT
+  }
+  // Four bars form a compact waveform mark.
+  for i in 0..4 {
+    let h = [14, 28, 20, 10][i]
+    c.box(mut scene, 56 + 8 * i, 46 - h / 2, 5, h, 3, MINT)
+  }
+  c.text(mut scene, font, "Lumen", 99, 55, 26, WHITE)
+  c.box(mut scene, 202, 34, 1, 24, 0, LINE)
+  c.text(mut scene, font, "Shader gallery", 225, 53, 18, MUTED)
+  c.box(mut scene, 932, 29, 104, 34, 17, Color.rgba(status.r, status.g, status.b, 0.095f32))
+  c.box(mut scene, 947, 42, 8, 8, 4, status)
+  c.text(
+    mut scene,
+    font,
+    if failed {
+      "Fallback"
+    } else if paused {
+      "Paused"
+    } else {
+      "Live"
+    },
+    966,
+    52,
+    15,
+    status
+  )
+  c.text(mut scene, font, "REV  {revision}", 1071, 52, 15, MUTED)
+
+  let panel = c.rect(56, 92, 1088, 410)
+  var shadow = Primitive.new(c.rect(56, 101, 1088, 410), Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.42f32))
+  shadow.kind = Kind.Shadow
+  shadow.blur = (13.0f32 * unit).min(32.0f32)
+  shadow.radius = 24.0f32 * unit
+  scene.add(shadow)
+  sky(mut scene, panel, index, 24.0f32 * unit)
+  c.text(mut scene, font, "0{index+1}    /    03", 96, 406, 15, WHITE)
+  c.text(mut scene, font, title(index), 94, 462, 48, WHITE)
+  c.box(mut scene, 1052, 408, 56, 56, 28, GLASS)
+  if paused {
+    c.text(mut scene, font, "▶", 1071, 444, 21, WHITE)
+  } else {
+    c.box(mut scene, 1072, 426, 5, 20, 2, WHITE)
+    c.box(mut scene, 1083, 426, 5, 20, 2, WHITE)
+  }
+  for i in 0..3 {
+    let x = 56 + 370 * i
+    var card = Primitive.new(c.rect(x, 534, 348, 166), Color.rgba(0.016f32, 0.021f32, 0.037f32, 1.0f32))
+    card.radius = 16.0f32 * unit
+    card.stroke = if i==index {
+      2.0f32 * unit
+    } else {
+      unit
+    }
+    card.border = if i==index {
+      MINT
+    } else {
+      LINE
+    }
+    scene.add(card)
+    sky(mut scene, c.rect(x + 8, 542, 332, 102), i, 10.0f32 * unit)
+    c.text(mut scene, font, title(i), x + 20, 679, 18, WHITE)
+    if i==index {
+      c.box(mut scene, x + 312, 665, 13, 13, 7, MINT)
+    } else {
+      c.text(mut scene, font, "0{i+1}", x + 307, 678, 15, MUTED)
+    }
+  }
+  c.text(mut scene, font, "sky.glsl", 56, 750, 16, WHITE)
+  c.text(
+    mut scene,
+    font,
+    if failed {
+      "Compile error   /   Previous shader retained"
+    } else {
+      "Save to reload"
+    },
+    134,
+    750,
+    16,
+    if failed {
+      status
+    } else {
+      MUTED
+    }
+  )
+  c.text(mut scene, font, "←   →", 827, 750, 17, WHITE)
+  c.text(mut scene, font, "Switch", 887, 750, 16, MUTED)
+  c.text(mut scene, font, "Space", 991, 750, 16, WHITE)
+  c.text(mut scene, font, if paused {
+    "Resume"
+  } else {
+    "Pause"
+  }, 1055, 750, 16, MUTED)
+  return scene
+}
