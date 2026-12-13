@@ -172,7 +172,7 @@ pub fn paint(font: Typeface, width: Int, height: Int, index: Int, paused: Bool, 
       c.text(mut scene, font, "0{i+1}", x + 307, 678, 15, MUTED)
     }
   }
-  c.text(mut scene, font, "sky.glsl", 56, 750, 16, WHITE)
+  c.text(mut scene, font, "sky.slang", 56, 750, 16, WHITE)
   c.text(
     mut scene,
     font,

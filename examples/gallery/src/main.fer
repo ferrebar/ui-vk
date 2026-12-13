@@ -284,7 +284,7 @@ fn windowed(env: Env, studio: mut Studio, limit: Int) -> Result[Unit, Failure] {
 fn main(env: Env) -> Result[Unit, Failure] {
   let args = env.args.values()
   var offset = 0
-  var path = Path.from("sky.glsl")
+  var path = Path.from("sky.slang")
   if args.len()>=2 && args[0]=="--source" {
     path = Path.from(args[1])
     offset = 2

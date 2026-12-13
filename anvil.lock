@@ -4,8 +4,8 @@ root = "."
 [[packages]]
 source = "."
 name = "ui-vk"
-version = "0.1.0"
-fingerprint = "fnv1a64:ebc4dde42be095c4"
+version = "0.2.0"
+fingerprint = "fnv1a64:318649ba88795d07"
 
 [packages.dependencies]
 draw = "registry+https://pkg.ferron-lang.dev/ferrebar/draw@0.1.0"

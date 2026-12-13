@@ -5,7 +5,7 @@ root = "."
 source = "."
 name = "gallery"
 version = "0.1.0"
-fingerprint = "fnv1a64:9d90b9d25e31ec9a"
+fingerprint = "fnv1a64:ea98ee4d3c694a48"
 
 [packages.dependencies]
 draw = "registry+https://pkg.ferron-lang.dev/ferrebar/draw@0.1.0"
@@ -20,7 +20,7 @@ vulkan = "registry+https://pkg.ferron-lang.dev/ferron-lang/vulkan@0.2.2"
 source = "../.."
 name = "ui-vk"
 version = "0.1.0"
-fingerprint = "fnv1a64:ebc4dde42be095c4"
+fingerprint = "fnv1a64:19a88daf92feaf00"
 
 [packages.dependencies]
 draw = "registry+https://pkg.ferron-lang.dev/ferrebar/draw@0.1.0"

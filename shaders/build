@@ -1,9 +1,12 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-glslc --target-env=vulkan1.0 ui.vert -o ui.vert.spv
-spirv-val --target-env vulkan1.0 ui.vert.spv
+slangc ui.vert.slang -target spirv -emit-spirv-directly -matrix-layout-column-major -O3 -entry main -stage vertex -o ui.vert.spv
+spirv-val --target-env vulkan1.3 ui.vert.spv
 for name in default meter; do
-    { cat ui.frag "$name.glsl"; echo '}'; } | glslc --target-env=vulkan1.0 -fshader-stage=frag - -o "$name.frag.spv"
-    spirv-val --target-env vulkan1.0 "$name.frag.spv"
+    tmp=$(mktemp --suffix=.slang)
+    { cat ui.frag.slang "$name.slang"; echo '}'; } > "$tmp"
+    slangc "$tmp" -target spirv -emit-spirv-directly -matrix-layout-column-major -O3 -entry main -stage fragment -o "$name.frag.spv"
+    rm -f "$tmp"
+    spirv-val --target-env vulkan1.3 "$name.frag.spv"
 done

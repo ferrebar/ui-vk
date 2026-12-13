@@ -228,8 +228,8 @@ fn effects() -> Unit {
 fn materials(context: TestContext) -> Unit {
   var h = host()
   let spec = MaterialSpec.new(true)
-  let source = "return vec4(params[3].w, seconds, tint.b, 1.0);"
-  let custom = Material.compile(context.fs, context.process, "custom.glsl", source, spec).expect_ok("valid shader")
+  let source = "return float4(params[3].w, seconds, tint.b, 1.0);"
+  let custom = Material.compile(context.fs, context.process, "custom.slang", source, spec).expect_ok("valid shader")
   h.painter.install(h.device, 2, custom).expect_ok("install")
   var scene = Scene.new(32, 16)
   scene.fill(bounds(0, 0, 16, 16), RED)
@@ -249,8 +249,8 @@ fn materials(context: TestContext) -> Unit {
   expect.equal(custom_pixel.r>=186u8 && custom_pixel.r<=190u8, true)
   expect.equal(custom_pixel.g>=135u8 && custom_pixel.g<=139u8, true)
   expect.equal(custom_pixel.b, 255u8)
-  let bad = Material.compile(context.fs, context.process, "bad.glsl", "return broken;", spec).expect_err("bad shader")
-  expect.equal(bad.contains("bad.glsl"), true)
+  let bad = Material.compile(context.fs, context.process, "bad.slang", "return broken;", spec).expect_err("bad shader")
+  expect.equal(bad.contains("bad.slang"), true)
   var invalid = spec
   invalid.offsets = [0, 16, 32, 48]
   expect.equal(Material.load(context.fs, context.process, "bad.spv", custom.spirv(), invalid).is_err(), true)
@@ -309,8 +309,8 @@ fn replacement(context: TestContext) -> Unit {
   let red = Rgba.new(1, 1, Pixel.rgb(255u8, 0u8, 0u8))
   let blue = Rgba.new(2, 2, Pixel.rgb(0u8, 0u8, 255u8))
   let spec = MaterialSpec.new(false)
-  let old = Material.compile(context.fs, context.process, "old.glsl", "return texel;", spec).expect_ok("compile")
-  let fresh = Material.compile(context.fs, context.process, "fresh.glsl", "return vec4(texel.b, 1.0, texel.r, 1.0);", spec).expect_ok("compile")
+  let old = Material.compile(context.fs, context.process, "old.slang", "return texel;", spec).expect_ok("compile")
+  let fresh = Material.compile(context.fs, context.process, "fresh.slang", "return float4(texel.b, 1.0, texel.r, 1.0);", spec).expect_ok("compile")
   h.painter.set_image(1, red).expect_ok("add")
   h.painter.install(h.device, 2, old).expect_ok("initial")
   var scene = Scene.new(16, 16)
@@ -493,7 +493,7 @@ fn game_pass(context: TestContext) -> Unit {
   let view = ImageView.new(h.device, depth.id(), format, VK_IMAGE_ASPECT_DEPTH_BIT).expect_ok("depth view")
   let fb = Framebuffer.new(h.device, pass, [capture.view(), view.id()], 64, 16).expect_ok("framebuffer")
   var painter = Painter.new(h.device, pass, CAPTURE_FORMAT, 1, 32, []).expect_ok("painter")
-  let shader = Material.compile(context.fs, context.process, "flat.glsl", "return tint;", MaterialSpec.new(false)).expect_ok("compile")
+  let shader = Material.compile(context.fs, context.process, "flat.slang", "return tint;", MaterialSpec.new(false)).expect_ok("compile")
   painter.install(h.device, 2, shader).expect_ok("install")
   var scene = Scene.new(64, 16)
   scene.fill(bounds(0, 0, 16, 16), RED)

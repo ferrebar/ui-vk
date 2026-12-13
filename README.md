@@ -15,7 +15,7 @@ a large preview and three individually parameterized thumbnails. A shared
 clock drives the shader. The text uses the same glyph atlas as desktop UI.
 
 Use Ferron 0.11.0-alpha.5 and a Vulkan driver. For the gallery, also install
-GLFW, the [ui_text](https://github.com/ferrebar/ui-text/blob/main/README.md) dependencies, `glslc` and
+GLFW, the [ui_text](https://github.com/ferrebar/ui-text/blob/main/README.md) dependencies, `slangc` and
 `spirv-val` from SPIRV-Tools.
 
 ```sh
@@ -27,13 +27,13 @@ target/gallery --frames 60
 ```
 
 Click a thumbnail or press left/right to switch palettes. Space toggles
-playback and Escape exits. Edit [sky.glsl](examples/gallery/sky.glsl)
+playback and Escape exits. Edit [sky.slang](examples/gallery/sky.slang)
 and save it while the window is open. Try `float moonRadius = 0.16;` or
 `float speed = 0.8;`. The example checks the file every 250 ms. A successful
 edit changes the revision counter. Syntax errors print a line number and
 leave the last good revision visible. A broken or missing source on startup
 selects the embedded `sky.spv`, revision zero. To edit a scratch copy, run
-`target/gallery --source scratch.glsl`.
+`target/gallery --source scratch.slang`.
 
 ## Integrate with an existing pass
 
@@ -41,7 +41,7 @@ Add the packages that your application imports.
 
 ```toml
 [dependencies]
-ui_vk = { package = "ferrebar/ui-vk", version = "^0.1.0" }
+ui_vk = { package = "ferrebar/ui-vk", version = "^0.2.0" }
 ui = { package = "ferrebar/ui", version = "^0.1.0" }
 draw = { package = "ferrebar/draw", version = "^0.1.0" }
 vulkan = { package = "ferron-lang/vulkan", version = "^0.2.2" }
@@ -172,7 +172,7 @@ install only on success, as in `Studio.reload` in the gallery.
 
 ```fer
 let spec = MaterialSpec.new(true)
-let material = Material.compile(env.fs, env.process, "pulse.glsl", source, spec)?
+let material = Material.compile(env.fs, env.process, "pulse.slang", source, spec)?
 painter.install(device, 2, material)?
 ```
 
@@ -183,15 +183,15 @@ f32 parameters, zero-filled to four vec4s at instance byte offsets
 112, 128, 144 and 160. Only materials declaring a clock receive the
 supplied f32 time in seconds. All others receive zero.
 
-```glsl
+```slang
 // Local UV, sampled texel, straight tint, pixel size and seconds are in scope.
 float phase = 6.283185 * uv.x + seconds * params[0].x;
-return vec4(tint.rgb * texel.rgb, tint.a * (0.6 + 0.4 * cos(phase)));
+return float4(tint.rgb * texel.rgb, tint.a * (0.6 + 0.4 * cos(phase)));
 ```
 
-The [wrapper](shaders/ui.frag) supplies a fragment `main`, set 0 binding 0
-sampler2D, coverage, alpha conversion and one vec4 output. Live bodies are
-straight-line GLSL statements without braces, preprocessor directives or
+The [wrapper](shaders/ui.frag.slang) supplies a fragment `main`, set 0 binding 0
+sampler2D, coverage, alpha conversion and one float4 output. Live bodies are
+straight-line Slang statements without braces, preprocessor directives or
 block comments. `Material.load` accepts an already compiled fragment. Both
 paths run `spirv-val` and check the entry point, descriptor and varying
 types, locations, flat interpolation, output and declared offsets.
@@ -211,14 +211,16 @@ shaders/build
 
 The tests render offscreen, compare pixels including meter levels 0/50/100%,
 exercise rejected shader replacements and keep earlier submissions alive
-during texture and pipeline replacement. They require `glslc`, `spirv-val`
+during texture and pipeline replacement. They require `slangc`, `spirv-val`
 and a Vulkan driver, including software Vulkan such as lavapipe. The
 checked-in built-ins run without compiler tools. The gallery also validates
 its bundled fallback at startup. Regenerate that fallback after choosing
 a new default body.
 
 ```sh
-{ cat shaders/ui.frag examples/gallery/sky.glsl; echo '}'; } |
-  glslc --target-env=vulkan1.0 -fshader-stage=frag - -o examples/gallery/sky.spv
-spirv-val --target-env vulkan1.0 examples/gallery/sky.spv
+tmp=$(mktemp --suffix=.slang)
+{ cat shaders/ui.frag.slang examples/gallery/sky.slang; echo '}'; } > "$tmp"
+slangc "$tmp" -target spirv -emit-spirv-directly -matrix-layout-column-major -O3 -entry main -stage fragment -o examples/gallery/sky.spv
+rm -f "$tmp"
+spirv-val --target-env vulkan1.3 examples/gallery/sky.spv
 ```
